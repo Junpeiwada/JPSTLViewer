@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { exportGlb, findKicadCli, openInKicad as launchKicad, KicadCli, KicadMissing } from './kicad';
 import { GlbCache } from './glbCache';
+import { externalUris, isCompleteGltf, uriToRelativePath } from './gltfResources';
 
 const VIEW_TYPE = 'jpstlviewer.preview';
 const PCB_VIEW_TYPE = 'jpstlviewer.pcbPreview';
@@ -12,6 +13,8 @@ const EXPORT_MS_KEY = 'jpstlviewer.exportMs';
 const MAX_EXPORT_MS = 100;
 // ファイルごとの見た目を覚えておく件数の上限（古いものから捨てる）
 const MAX_FILE_LOOKS = 500;
+// glTF の「ファイルの材質」（材質のプリセットの代わりに、ファイルに書かれた材質・テクスチャで描く）。webview の looks.ts と同じ値
+const FILE_MATERIAL = 'file';
 
 // ファイルの書き込み途中に読むと壊れたファイルを渡してしまうので、変更通知から少し待つ
 const RELOAD_DEBOUNCE_MS = 250;
@@ -62,7 +65,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('jpstlviewer.open', (uri?: vscode.Uri) => {
       const target = uri ?? vscode.window.activeTextEditor?.document.uri;
       if (!target) {
-        vscode.window.showWarningMessage('開く STL / 3MF / KiCad 基板のファイルを選んでください');
+        vscode.window.showWarningMessage('開く STL / 3MF / glTF / KiCad 基板のファイルを選んでください');
         return;
       }
       vscode.commands.executeCommand('vscode.openWith', target, isPcbUri(target) ? PCB_VIEW_TYPE : VIEW_TYPE);
@@ -82,6 +85,11 @@ export function deactivate() {}
 
 function isPcbUri(uri: vscode.Uri): boolean {
   return uri.path.toLowerCase().endsWith('.kicad_pcb');
+}
+
+/** .glb / .gltf は three の GLTFLoader で読む（.kicad_pcb の書き出しの GLB は従来の読み方のまま） */
+function isGltfUri(uri: vscode.Uri): boolean {
+  return /\.(glb|gltf)$/i.test(uri.path);
 }
 
 /** アクティブなタブが KiCad 基板のプレビューか .kicad_pcb のテキストなら、その uri */
@@ -235,6 +243,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     const uri = document.uri;
     const isPcb = isPcbUri(uri);
+    const isGltf = isGltfUri(uri);
     // 実行中の KiCad 書き出し。新しい書き出しの開始・裏に回る・閉じるで中断する
     let exporting: AbortController | undefined;
     const abortExport = () => {
@@ -389,6 +398,52 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     const send = (kind: 'load' | 'reload') => (isPcb ? sendPcb(kind) : sendFile(kind));
 
+    // glTF が参照している外部ファイル（.bin・画像）の監視。読むたびに参照先に合わせて張り直す
+    const resourceWatchers = new Map<string, vscode.FileSystemWatcher>();
+    const watchResources = (targets: vscode.Uri[]) => {
+      const keep = new Set(targets.map((t) => t.toString()));
+      for (const [key, w] of resourceWatchers) {
+        if (!keep.has(key)) {
+          w.dispose();
+          resourceWatchers.delete(key);
+        }
+      }
+      for (const t of targets) {
+        const key = t.toString();
+        if (resourceWatchers.has(key)) continue;
+        const w = vscode.workspace.createFileSystemWatcher(
+          new vscode.RelativePattern(vscode.Uri.joinPath(t, '..'), t.path.split('/').pop() ?? ''),
+        );
+        w.onDidChange(scheduleReload);
+        w.onDidCreate(scheduleReload);
+        resourceWatchers.set(key, w);
+      }
+    };
+
+    /** glTF の参照先を読む。キーは JSON に書かれた uri のまま（webview の GLTFLoader がその文字列で引く） */
+    const readGltfResources = async (data: Uint8Array) => {
+      const resources: Record<string, Uint8Array> = {};
+      const missing: string[] = [];
+      const dir = vscode.Uri.joinPath(uri, '..');
+      const targets: vscode.Uri[] = [];
+      for (const ref of externalUris(data)) {
+        const target = vscode.Uri.joinPath(dir, uriToRelativePath(ref));
+        targets.push(target);
+        try {
+          resources[ref] = new Uint8Array(await vscode.workspace.fs.readFile(target));
+        } catch {
+          missing.push(ref);
+        }
+      }
+      if (missing.length) {
+        log(`参照先が見つからない: ${missing.join(', ')}`);
+      }
+      if (!disposed) {
+        watchResources(targets);
+      }
+      return { resources, missing };
+    };
+
     const sendFile = async (kind: 'load' | 'reload') => {
       const gen = generation;
       for (let attempt = 0; attempt <= RETRY_COUNT; attempt++) {
@@ -402,13 +457,19 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             log(`${kind} を破棄（読んでいる間に webview が替わった: 世代 ${gen} → ${generation}）`);
             return;
           }
-          const complete = isCompleteFile(data);
+          const complete = isGltf ? isCompleteGltf(data) : isCompleteFile(data);
           if (complete || attempt === RETRY_COUNT) {
+            // glTF が参照する .bin や画像も読んで添える（webview はファイルを読めない）
+            const { resources, missing } = isGltf ? await readGltfResources(data) : { resources: undefined, missing: [] };
+            if (gen !== generation) {
+              log(`${kind} を破棄（参照先を読んでいる間に webview が替わった: 世代 ${gen} → ${generation}）`);
+              return;
+            }
             // readFile は Node の Buffer を返す。Buffer は toJSON を持つので、そのまま送ると
             // {type:'Buffer', data:[…]} に化ける。素の Uint8Array に写してから送る
             // 送信の失敗は読み直しで取り戻さない（catch に落ちると同じものを二度送ってしまう）
             const delivered = await panel.webview
-              .postMessage({ type: kind, name: uri.path.split('/').pop(), data: new Uint8Array(data) })
+              .postMessage({ type: kind, name: uri.path.split('/').pop(), data: new Uint8Array(data), resources, missing })
               .then(
                 (ok) => ok,
                 (e) => {
@@ -416,7 +477,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
                   return false;
                 },
               );
-            log(`${kind} を送った: ${data.byteLength} バイト・${attempt + 1} 回目${complete ? '' : '（不完全なまま）'}・世代 ${gen}${delivered ? '' : '・届かず'}`);
+            const extra = resources ? `・参照先 ${Object.keys(resources).length} 個${missing.length ? `（見つからない ${missing.length} 個）` : ''}` : '';
+            log(`${kind} を送った: ${data.byteLength} バイト${extra}・${attempt + 1} 回目${complete ? '' : '（不完全なまま）'}・世代 ${gen}${delivered ? '' : '・届かず'}`);
             return;
           }
         } catch (err) {
@@ -484,6 +546,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             type: 'init',
             config: this.readConfig(),
             isPcb,
+            isGltf,
+            // 初めて開くファイルか。glTF は初めてなら、最後に使った材質ではなく「ファイルの材質」で始める
+            hasFileLook: uri.toString() in this.fileLooks(),
             name: uri.path.split('/').pop(), // 読み込み中の表示に、データが届く前からファイル名を出す
             look: { ...this.context.globalState.get<Look>(STATE_KEY), ...this.fileLooks()[uri.toString()] },
           });
@@ -556,6 +621,10 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       abortExport();
       clearTimeout(timer);
       watcher.dispose();
+      for (const w of resourceWatchers.values()) {
+        w.dispose();
+      }
+      resourceWatchers.clear();
       configListener.dispose();
     });
   }
@@ -604,6 +673,10 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
   private saveLook(uri: vscode.Uri, look: Look) {
     // STL の色の置き換えと基板の隠した層はそのファイルだけのもの。ほかのファイルに引き継がないよう共通の見た目には入れない
     const { colorMap, hiddenLayers, ...shared } = look;
+    // 「ファイルの材質」は glTF にしか無いので、ほかのファイルの既定には引き継がない（前の材質を残す）
+    if (shared.material === FILE_MATERIAL) {
+      shared.material = this.context.globalState.get<Look>(STATE_KEY)?.material ?? shared.material;
+    }
     this.context.globalState.update(STATE_KEY, shared);
     const files = this.fileLooks();
     const key = uri.toString();
@@ -634,9 +707,12 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       "default-src 'none'",
       `img-src ${webview.cspSource} blob: data:`,
       `style-src ${webview.cspSource}`,
-      `script-src 'nonce-${nonce}'`,
+      // wasm-unsafe-eval は WebAssembly のコンパイルだけを許す（JS の eval は許さない）。glTF の meshopt 圧縮の展開に使う
+      `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'`,
       // 解析の Worker は webview.js に埋め込んだ JS を blob から起動する
       'worker-src blob:',
+      // glTF の埋め込みバッファ・テクスチャは GLTFLoader が blob: / data: から fetch で読む
+      'connect-src blob: data:',
     ].join('; ');
     return `<!DOCTYPE html>
 <html lang="ja">

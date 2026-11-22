@@ -1,4 +1,4 @@
-// STL / 3MF / GLB（KiCad 基板）プレビューの webview 本体。
+// STL / 3MF / glTF / GLB（KiCad 基板）プレビューの webview 本体。
 // リアルタイム PBR（環境光 IBL・ソフトシャドウ・GTAO・MSAA）で描く。
 import * as THREE from 'three';
 import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
@@ -7,9 +7,10 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { BACKGROUNDS, DEFAULT_LOOK, LIGHTS, Look, MATERIALS, applyMaterial } from './looks';
+import { BACKGROUNDS, DEFAULT_LOOK, FILE_MATERIAL, LIGHTS, Look, MATERIALS, applyMaterial } from './looks';
 import parseWorkerCode from 'parse-worker-code';
 import type { GlbLayers } from './glb';
+import { disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
 import { fromGeomData, parseModel, type ParsedModel } from './parse';
 import type { ParseRequest } from './parseWorker';
@@ -163,6 +164,12 @@ let hasModel = false;
 let stlHasColors = false; // 読み込んだファイルに色が埋め込まれているか（STL はヘッダの COLOR=、3MF はフィラメント・材質、GLB は材質の色）
 let layers: GlbLayers | null = null; // 読み込んだ基板の層の分け方（STL / 3MF は null）
 let palette: StlPalette | null = null; // 読み込んだファイルの色の一覧と、三角形ごとの色の番号
+let isGltf = false; // .glb / .gltf を開いている（GLTFLoader で読み、ファイルの材質で描ける）
+let gltfModel: GltfModel | null = null; // 読み込んだ glTF（STL / 3MF / 基板は null）
+let lastResources: Record<string, Uint8Array> | undefined; // glTF が参照する外部ファイル（拡張が読んで添える）
+let lastMissing: string[] = []; // glTF が参照しているのに見つからなかったファイル
+// 材質のプリセットで glTF を描くときの材質。ファイルの材質ごとに 1 つ作って使い回す
+const presetMaterials = new Map<THREE.Material, THREE.MeshPhysicalMaterial>();
 let viewSaveTimer: ReturnType<typeof setTimeout> | undefined;
 let contextLost = false;
 let receivedLoad = false; // この webview で最初の load を受け取ったか
@@ -365,7 +372,10 @@ const modelMat = new THREE.MeshPhysicalMaterial({ side: THREE.DoubleSide });
 const model = new THREE.Mesh(new THREE.BufferGeometry(), modelMat);
 model.castShadow = true;
 model.receiveShadow = true;
-scene.add(model);
+// 置いたモデル全体（STL / 3MF / 基板は model、glTF は読み込んだシーン）を入れる。床から浮かせるのはこのグループ
+const content = new THREE.Group();
+content.add(model);
+scene.add(content);
 
 // 重ねる層（半透明のレジストなど）。model の子にして、浮かせた位置がそのまま効くようにする。
 // 影は落とさず（半透明の膜が本体に影を作らない）、深度も書かない（下の銅が透けて見えるように）
@@ -377,7 +387,7 @@ overlay.visible = false;
 model.add(overlay);
 
 // ---- 長さの計測（画面に重ねる定規）----
-const measure = new Measure(canvas, camera, model, () => {
+const measure = new Measure(canvas, camera, content, (o) => o !== overlay, () => {
   ui.measureBtn.classList.toggle('active', measure.active);
   ui.measureClear.hidden = !measure.hasSegments;
   requestMeasureDraw();
@@ -397,7 +407,19 @@ composer.addPass(new OutputPass());
 
 // ---- STL / 3MF の読み込みと配置 ----
 let radius = 1;
+let modelTop = 0; // 床に置いたモデルの高さ（mm）。全体表示の注視点に使う
 let lightDist = 1; // ライトからモデル中心までの距離（layoutScene で決める）
+
+/** 前に読んだ glTF を外して捨てる */
+function clearGltf() {
+  if (!gltfModel) {
+    return;
+  }
+  disposeGltf(gltfModel);
+  gltfModel = null;
+  for (const m of presetMaterials.values()) m.dispose();
+  presetMaterials.clear();
+}
 
 /** 解析済みの形（parse.ts。向きと法線は直してある）を画面に置く */
 function loadModel(parsed: ParsedModel, fit: boolean) {
@@ -413,8 +435,11 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   // 重ねる層は本体の bbox で動かす（本体と同じ位置に重なるように）
   overGeom?.translate(-center.x, -box.min.y, -center.z);
 
+  clearGltf();
+  model.visible = true;
   model.geometry.dispose();
   model.geometry = geom;
+  modelTop = size.y;
   overlay.geometry.dispose();
   overlay.geometry = overGeom ?? new THREE.BufferGeometry();
   overlay.visible = overGeom !== null;
@@ -447,21 +472,84 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   requestRaster();
 }
 
+/** 読み込んだ glTF を画面に置く。床に接地させ、XZ は原点中心に */
+function loadGltfModel(g: GltfModel, fit: boolean) {
+  clearGltf();
+  // STL 用のメッシュは空にして隠す（計測・層の処理が古い形を見ないように）
+  model.geometry.dispose();
+  model.geometry = new THREE.BufferGeometry();
+  model.visible = false;
+  overlay.geometry.dispose();
+  overlay.geometry = new THREE.BufferGeometry();
+  overlay.visible = false;
+
+  const box = new THREE.Box3().setFromObject(g.root);
+  if (box.isEmpty()) {
+    throw new Error('glTF の大きさを測れません（頂点がありません）');
+  }
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  g.root.position.set(-center.x, -box.min.y, -center.z);
+  content.add(g.root);
+  gltfModel = g;
+  radius = Math.max(box.getBoundingSphere(new THREE.Sphere()).radius, 1e-3);
+  modelTop = size.y;
+  hasModel = true;
+  palette = null;
+  stlHasColors = true; // プリセットで描くときに「ファイルの色を使う」を選べる
+  layers = null;
+  applyStlColors();
+  buildStlColorRows();
+  buildLayerRows();
+  applyLayerVisibility();
+  applyLook();
+
+  layoutScene();
+  if (fit) {
+    fitView();
+  }
+
+  // 表示は CAD の軸で（glTF は Y 上向きなので、three の X, -Z, Y がファイルを Z 上向きに見たときの X, Y, Z）
+  const notes = [
+    g.parts.length >= 2 ? `${g.parts.length} 部品` : '',
+    g.textured ? 'テクスチャあり' : '',
+  ].filter(Boolean).join(' ・ ');
+  ui.dims.textContent = `${size.x.toFixed(2)} × ${size.z.toFixed(2)} × ${size.y.toFixed(2)} mm ・ ${g.triangles.toLocaleString()} 三角形${notes ? ` ・ ${notes}` : ''}`;
+  ui.message.textContent = lastMissing.length ? `見つからないファイルがあります: ${lastMissing.join(', ')}` : '';
+  ui.kicadNotice.hidden = true;
+  requestRaster();
+}
+
 /** 隠してある層か（look.hiddenLayers は key で持つので、再読込で層の並びが変わっても効く） */
 function isLayerHidden(key: string) {
   return !!look.hiddenLayers?.includes(key);
 }
 
+/** 層パネルに出す項目。基板は層、glTF は部品（2 つ以上あるとき）。どちらも無ければ null */
+function layerItems(): { key: string; label: string }[] | null {
+  if (gltfModel) {
+    return gltfModel.parts.length >= 2 ? gltfModel.parts : null;
+  }
+  return layers ? layers.list : null;
+}
+
 /** 層パネルのチェックボックスを作り直す。層が無い（STL / 3MF）ときはボタンごと隠す */
 function buildLayerRows() {
   ui.layerList.replaceChildren();
-  ui.layersBtn.hidden = !layers;
-  if (!layers) {
+  const items = layerItems();
+  ui.layersBtn.hidden = !items;
+  // glTF では同じパネルで部品を切り替える
+  ui.layersBtn.textContent = gltfModel ? '部品' : '層';
+  ui.layersBtn.title = gltfModel
+    ? '部品（glTF のノード）ごとに表示・非表示を切り替える'
+    : '基板の層（部品・シルク・銅など）を表示・非表示にする';
+  ui.layersAll.title = gltfModel ? '隠した部品をすべて表示する' : '隠した層をすべて表示する';
+  if (!items) {
     ui.layers.hidden = true;
     ui.layersBtn.classList.remove('active');
     return;
   }
-  for (const l of layers.list) {
+  for (const l of items) {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.dataset.key = l.key;
@@ -484,6 +572,15 @@ function buildLayerRows() {
 
 /** 隠した層の三角形を外すインデックスを本体と重ねる層に張る（ジオメトリは作り直さない）。何も隠さないときは外して元どおり */
 function applyLayerVisibility() {
+  if (gltfModel) {
+    // glTF は部品のノードごと隠す
+    for (const p of gltfModel.parts) {
+      p.object.visible = gltfModel.parts.length < 2 || !isLayerHidden(p.key);
+    }
+    requestMeasureDraw();
+    requestRaster();
+    return;
+  }
   const apply = (geom: THREE.BufferGeometry, faces: Uint8Array | null) => {
     const count = geom.attributes.position?.count ?? 0;
     // 三角形の数が合わない（想定外の並び）ときは、ずれた表示にならないよう全部見せる
@@ -520,7 +617,7 @@ function layoutScene() {
   const r = radius;
   // 大きさに比例して浮かせる＝どの大きさでも画面上の浮き具合と影の離れ方がそろう
   const lift = r * config.floatRatio;
-  model.position.y = lift;
+  content.position.y = lift;
   const target = new THREE.Vector3(0, lift + r * 0.5, 0);
 
   const d = r * KEY_DIST;
@@ -547,8 +644,7 @@ function layoutScene() {
 }
 
 function fitView() {
-  const top = model.geometry.boundingBox ? model.geometry.boundingBox.max.y : 0;
-  const target = new THREE.Vector3(0, model.position.y + top * 0.45, 0);
+  const target = new THREE.Vector3(0, content.position.y + modelTop * 0.45, 0);
   const dist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.35;
   camera.position.copy(target).addScaledVector(VIEW_DIR, dist);
   camera.up.set(0, 1, 0); // 自由回転で傾いた上方向を戻す
@@ -575,8 +671,16 @@ function applyCamLight() {
 // ---- 見た目（材質・色・背景・ライト）----
 function applyLook() {
   applyLights();
+  const fileMaterial = look.material === FILE_MATERIAL && isGltf;
   const useStlColor = stlHasColors && look.useStlColor;
   applyMaterial(modelMat, look.material, look.color, useStlColor);
+  applyGltfMaterials();
+  // ファイルの材質で描いているときは、色を選ぶ意味がない
+  ui.colorBtn.disabled = fileMaterial;
+  if (fileMaterial && !ui.colorPanel.hidden) {
+    ui.colorPanel.hidden = true;
+    ui.colorBtn.classList.remove('active');
+  }
   // 重ねる層も同じプリセット・同じ単色（半透明は材質の opacity で効く）
   applyMaterial(overlayMat, look.material, look.color, useStlColor);
   overlayMat.transparent = true;
@@ -601,7 +705,7 @@ function applyLook() {
   }
   ui.colorHex.disabled = useStlColor;
   // ファイルの色で塗っているときは、ボタンの見本も「ファイルの色」と分かる斜線にする
-  ui.swatch.style.background = useStlColor
+  ui.swatch.style.background = useStlColor || fileMaterial
     ? 'repeating-linear-gradient(45deg, #999 0 3px, #ddd 3px 6px)'
     : look.color;
   ui.stlColor.checked = look.useStlColor;
@@ -620,6 +724,62 @@ function applyLook() {
   (document.getElementById('maskOpacity') as HTMLInputElement).value = String(look.maskOpacity);
   (document.getElementById('maskOpacityVal') as HTMLOutputElement).value = look.maskOpacity.toFixed(2);
   requestRaster();
+}
+
+/**
+ * glTF のメッシュの材質を決める。「ファイルの材質」なら読み込んだままの材質、プリセットならプリセットで描く。
+ * プリセットで「ファイルの色を使う」なら、元の材質の色・テクスチャ・頂点色・透明度を引き継ぐ。
+ * 凹凸（法線マップ）は形の一部なので、どちらでも引き継ぐ
+ */
+function applyGltfMaterials() {
+  if (!gltfModel) {
+    return;
+  }
+  const fileMaterial = look.material === FILE_MATERIAL;
+  const fileColor = look.useStlColor;
+  for (const mesh of gltfModel.meshes) {
+    const file = mesh.userData.fileMaterial as THREE.Material | THREE.Material[];
+    if (fileMaterial) {
+      mesh.material = file;
+      continue;
+    }
+    const toPreset = (orig: THREE.Material) => {
+      let mat = presetMaterials.get(orig);
+      if (!mat) {
+        mat = new THREE.MeshPhysicalMaterial();
+        presetMaterials.set(orig, mat);
+      }
+      const src = orig as THREE.MeshStandardMaterial;
+      const before = `${!!mat.map}|${mat.vertexColors}|${mat.transparent}|${!!mat.normalMap}|${mat.alphaTest > 0}`;
+      applyMaterial(mat, look.material, look.color, false);
+      mat.side = orig.side;
+      mat.normalMap = src.normalMap ?? null;
+      if (src.normalScale) mat.normalScale.copy(src.normalScale);
+      if (fileColor) {
+        mat.color.copy(src.color ?? new THREE.Color(1, 1, 1));
+        mat.sheenColor.copy(mat.color);
+        mat.attenuationColor.copy(mat.color);
+        mat.map = src.map ?? null;
+        mat.vertexColors = orig.vertexColors;
+        mat.transparent = orig.transparent;
+        mat.opacity = orig.opacity;
+        mat.alphaTest = orig.alphaTest;
+        mat.depthWrite = orig.depthWrite;
+      } else {
+        mat.map = null;
+        mat.transparent = false;
+        mat.opacity = 1;
+        mat.alphaTest = 0;
+        mat.depthWrite = true;
+      }
+      // テクスチャ・頂点色・透明の有無でシェーダが変わるので、そのときだけ作り直させる（色の変更のたびには作り直さない）
+      if (before !== `${!!mat.map}|${mat.vertexColors}|${mat.transparent}|${!!mat.normalMap}|${mat.alphaTest > 0}`) {
+        mat.needsUpdate = true;
+      }
+      return mat;
+    };
+    mesh.material = Array.isArray(file) ? file.map(toPreset) : toPreset(file);
+  }
 }
 
 function setLook(patch: Partial<Look>) {
@@ -1046,12 +1206,17 @@ function createWorker(): Worker | null {
   }
 }
 
-/** メインスレッドで解析する。先に一度描かせて、読み込み中の表示を出してから固まる */
-async function parseOnMain(data: Uint8Array): Promise<ParsedModel> {
-  await new Promise<void>((r) => {
+/** 一度描かせてから進む（重い処理の前に、読み込み中の表示を画面に出しておく） */
+function nextFrame(): Promise<void> {
+  return new Promise<void>((r) => {
     const t = setTimeout(r, 100); // 裏に回っていて rAF が来ないときも進める
     requestAnimationFrame(() => setTimeout(() => (clearTimeout(t), r()), 0));
   });
+}
+
+/** メインスレッドで解析する。先に一度描かせて、読み込み中の表示を出してから固まる */
+async function parseOnMain(data: Uint8Array): Promise<ParsedModel> {
+  await nextFrame();
   return parseModel(data, config.creaseAngle);
 }
 
@@ -1095,6 +1260,21 @@ async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed
   }
   const started = performance.now();
   try {
+    if (isGltf) {
+      // glTF はテクスチャを扱うのでメインスレッドで読む。先に一度描かせて、読み込み中の表示を出しておく
+      await nextFrame();
+      if (id !== parseSeq) {
+        return 'superseded';
+      }
+      const g = await loadGltf(data, lastResources);
+      if (id !== parseSeq) {
+        disposeGltf(g);
+        return 'superseded';
+      }
+      loadGltfModel(g, fit);
+      log(`glTF の読み込みと配置: ${Math.round(performance.now() - started)}ms・${g.meshes.length} メッシュ・${g.parts.length} 部品${g.textured ? '・テクスチャあり' : ''}`);
+      return 'done';
+    }
     const parsed = await parse(id, data);
     if (parsed === null || id !== parseSeq) {
       return 'superseded';
@@ -1171,14 +1351,24 @@ function setStatus(message: string, expectedMs?: number) {
 
 /** load / reload を受け取った。最初の load で、裏から戻ったときの視点と計測があれば戻す */
 let pendingRestore: Partial<ViewState> | null = null;
-async function handleLoad(msg: { type: 'load' | 'reload'; name: string; data: unknown }) {
+async function handleLoad(msg: {
+  type: 'load' | 'reload';
+  name: string;
+  data: unknown;
+  resources?: Record<string, unknown>;
+  missing?: string[];
+}) {
   ui.name.textContent = msg.name;
   if (msg.type === 'reload' && !receivedLoad) {
     log('最初の load より前の reload を捨てた');
     return; // 最初の load より前に届いた再読込は捨てる（すぐ後に load が来る）
   }
   lastData = toBytes(msg.data);
-  log(`${msg.type} を受け取った: ${lastData.byteLength} バイト`);
+  lastResources = msg.resources
+    ? Object.fromEntries(Object.entries(msg.resources).map(([k, v]) => [k, toBytes(v)]))
+    : undefined;
+  lastMissing = Array.isArray(msg.missing) ? msg.missing : [];
+  log(`${msg.type} を受け取った: ${lastData.byteLength} バイト${lastResources ? `・参照先 ${Object.keys(lastResources).length} 個` : ''}`);
   if (msg.type === 'load' && !receivedLoad) {
     receivedLoad = true;
     // 裏から戻って webview が作り直されたとき：前の視点と計測で再開する
@@ -1226,7 +1416,15 @@ window.addEventListener('message', (event) => {
       if (msg.name && !ui.name.textContent) {
         ui.name.textContent = msg.name; // 読み込み中の表示（setStatus が毎回読む）に、届く前からファイル名を出す
       }
-      if (!MATERIALS[look.material]) {
+      isGltf = !!msg.isGltf;
+      // glTF だけ「ファイルの材質」を選べる。初めて開く glTF はファイルの材質で始める
+      if (isGltf && !ui.material.querySelector(`option[value="${FILE_MATERIAL}"]`)) {
+        ui.material.add(new Option('ファイルの材質', FILE_MATERIAL), 0);
+      }
+      if (isGltf && !msg.hasFileLook) {
+        look.material = FILE_MATERIAL;
+      }
+      if (!MATERIALS[look.material] && !(isGltf && look.material === FILE_MATERIAL)) {
         look.material = DEFAULT_LOOK.material;
       }
       // 「KiCad で開く」は基板のときだけ。ツールバーは右端まで伸ばしてボタンを右に寄せる
@@ -1235,7 +1433,8 @@ window.addEventListener('message', (event) => {
       applyLook();
       break;
     case 'config': {
-      const creaseChanged = msg.config.creaseAngle !== config.creaseAngle;
+      // glTF はファイルの法線を使うので、陰影の角度が変わっても読み直さない
+      const creaseChanged = msg.config.creaseAngle !== config.creaseAngle && !isGltf;
       config = { ...DEFAULT_CONFIG, ...msg.config };
       if (creaseChanged && lastData) {
         void loadLastData(!hasModel); // 最初の読み込みの途中で変わったときは、全体表示もこちらで行う

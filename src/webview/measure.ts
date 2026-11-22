@@ -15,7 +15,7 @@ const END_CAP = 7;           // 端点の両側に出す止め線の長さ（px�
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
 interface Pick {
-  point: THREE.Vector3; // モデルのローカル座標（mm）
+  point: THREE.Vector3; // モデル（root）のローカル座標（mm）
   snapped: boolean;     // 頂点に吸着したか
 }
 
@@ -33,7 +33,10 @@ export class Measure {
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly camera: THREE.PerspectiveCamera,
-    private readonly model: THREE.Mesh,
+    // モデル全体を入れたグループ。座標はこのローカル（mm）で持つ。STL は 1 つのメッシュ、glTF は部品ごとのメッシュが入る
+    private readonly model: THREE.Object3D,
+    // 当てない物（半透明の重ねる層など）を除く
+    private readonly pickable: (o: THREE.Object3D) => boolean,
     private readonly onChange: () => void,
   ) {
     this.svg = document.createElementNS(SVG_NS, 'svg');
@@ -139,7 +142,8 @@ export class Measure {
     const rect = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
-    const hit = this.raycaster.intersectObject(this.model, false)[0];
+    // Raycaster は visible を見ないので、隠した部品（親が非表示のものも）はここで除く
+    const hit = this.raycaster.intersectObject(this.model, true).find((h) => h.face && this.shown(h.object));
     if (!hit || !hit.face) {
       return null;
     }
@@ -147,11 +151,13 @@ export class Measure {
     if (noSnap) {
       return { point: local, snapped: false };
     }
-    const pos = this.model.geometry.attributes.position;
+    const obj = hit.object as THREE.Mesh;
+    const pos = obj.geometry.attributes.position;
     let best: THREE.Vector3 | null = null;
     let bestPx = SNAP_PX;
     for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
-      const v = new THREE.Vector3().fromBufferAttribute(pos, i);
+      // 当たったメッシュのローカル → ワールド → モデルのローカル
+      const v = this.model.worldToLocal(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld));
       const s = this.toScreen(v);
       if (s) {
         const px = Math.hypot(s.x - (x - rect.left), s.y - (y - rect.top));
@@ -162,6 +168,18 @@ export class Measure {
       }
     }
     return best ? { point: best, snapped: true } : { point: local, snapped: false };
+  }
+
+  /** 表示されていて、当ててよい物か（自分と親がすべて visible） */
+  private shown(o: THREE.Object3D): boolean {
+    if (!this.pickable(o)) {
+      return false;
+    }
+    for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+      if (!p.visible) return false;
+      if (p === this.model) return true;
+    }
+    return true;
   }
 
   /** モデルのローカル座標を canvas 上の px に。カメラの後ろなら null */
@@ -175,7 +193,7 @@ export class Measure {
 
   /** 計測の線と目盛りを描き直す。カメラ・モデル・カーソルが変わるたびに呼ぶ */
   draw() {
-    this.model.updateMatrixWorld();
+    this.model.updateMatrixWorld(true);
     this.svg.replaceChildren();
     for (const [a, b] of this.segments) {
       this.drawRuler(a, b, false);

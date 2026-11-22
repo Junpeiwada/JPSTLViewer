@@ -24,6 +24,9 @@ export const LIGHTS: { key: 'keyLight' | 'fillLight' | 'envLight' | 'camLight'; 
   { key: 'camLight', label: 'カメラ', title: 'カメラの位置から当てる弱い光（影なし）。見ている側の暗がりを持ち上げる', max: 2 },
 ];
 
+/** glTF の「ファイルの材質」（プリセットの代わりに、ファイルに書かれた材質・テクスチャで描く）。extension.ts と同じ値 */
+export const FILE_MATERIAL = 'file';
+
 interface MaterialPreset {
   label: string;
   params: THREE.MeshPhysicalMaterialParameters;
