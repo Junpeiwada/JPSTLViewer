@@ -618,7 +618,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           changedWhileHidden = false;
           clearTimeout(timer);
           timer = undefined;
-          // STEP / IGES のときだけ occt を載せる（読めなければ載せず、webview が案内を出す）
+          // STEP / IGES のときだけ occt を載せる（読めなければ載せず、webview が案内を出す）。
+          // 待つ間に保存で reload が先に届いても、webview は最初の load より前の reload を捨てるので害は無い
           const occt = cad ? await this.loadOcct() : undefined;
           if (disposed || !ready || id !== webviewId) {
             log(`init を破棄（occt を読んでいる間に閉じた、または webview が替わった: 個体 ${id} → ${webviewId}）`);
@@ -635,7 +636,10 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             hasFileLook: uri.toString() in this.fileLooks(),
             name: uri.path.split('/').pop(), // 読み込み中の表示に、データが届く前からファイル名を出す
             look: { ...this.context.globalState.get<Look>(STATE_KEY), ...this.fileLooks()[uri.toString()] },
-          });
+          }).then(
+            (ok) => ok || log('init が届かず'),
+            (e) => log(`init の送信で例外: ${e}`),
+          );
           send('load');
           break;
         }
@@ -795,8 +799,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       `img-src ${webview.cspSource} blob: data:`,
       `style-src ${webview.cspSource}`,
       // wasm-unsafe-eval は WebAssembly のコンパイルだけを許す（JS の eval は許さない）。glTF の meshopt 圧縮の展開に使う
-      // STEP / IGES のパネルだけ unsafe-eval も許す。occt-import-js の embind が呼び出しの関数を new Function で作るため。
-      // 読み込む script は nonce 付きの webview.js だけなので、ほかのパネル（STL・glTF・基板）は厳しいまま残す
+      // STEP / IGES のパネルだけ unsafe-eval も許す。occt-import-js の embind が呼び出しの関数を new Function で作り、
+      // blob の Worker は文書の CSP を引き継ぐので Worker だけ緩めることはできない。ほかのパネル（STL・glTF・基板）は厳しいまま残す。
+      // メインスレッドにも効くので、ファイル由来の文字列（部品名など）は textContent / テキストノードだけで扱い、innerHTML・eval 系に渡さないこと
       `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'${allowEval ? " 'unsafe-eval'" : ''}`,
       // 解析の Worker は webview.js に埋め込んだ JS を blob から起動する
       'worker-src blob:',

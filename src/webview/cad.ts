@@ -36,6 +36,8 @@ export interface OcctResult { success: boolean; root: OcctNode; meshes: OcctMesh
 
 const NO_COLOR = '#9a9a9a'; // 色の付いていない面（3MF の一部の面にだけ色があるときと同じ灰色）
 const OTHER_LABEL = 'その他';
+// 「その他」の key は、実在の部品名「その他」（key は part:その他）とぶつからない値にする
+const OTHER_KEY = 'part-other:';
 
 // occt-import-js は OCCT の Quantity_Color の値（線形 RGB）をそのまま返すので、16 進にする前に sRGB へ戻す
 function toHex(c: [number, number, number]): string {
@@ -44,23 +46,27 @@ function toHex(c: [number, number, number]): string {
   return `#${h(c[0])}${h(c[1])}${h(c[2])}`;
 }
 
-/** 部品の一覧（label と、その下のメッシュ番号）。glTF の findParts と同じきまりで選ぶ */
 /**
  * 二重に UTF-8 にされた名前を戻す。OCCT（build123d・FreeCAD など）は日本語の名前を、UTF-8 のバイトを 1 文字ずつ
  * さらに UTF-8 にして STEP に書くことがあり、そのままだと「ãã¼ã¹」のように化ける。
  * 全部の文字が 0xFF 以下で、そのバイト列が正しい UTF-8 として読めるときだけ読み直す（「é」だけの名前などは UTF-8 にならないので触らない）
  */
 function fixDoubleUtf8(name: string): string {
-  if (!/[\u0080-ÿ]/.test(name) || /[^\u0000-ÿ]/.test(name)) {
+  if (!/[\u0080-\u00ff]/.test(name) || /[^\u0000-\u00ff]/.test(name)) {
     return name;
   }
+  let decoded: string;
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(name, (c) => c.charCodeAt(0)));
+    decoded = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(name, (c) => c.charCodeAt(0)));
   } catch {
     return name;
   }
+  // 読み直した ASCII 以外の文字が全部 U+0800 以上（かな・漢字など 3 バイトの文字）のときだけ採る。
+  // 本物のラテン 1 の名前（「Ø½」など）もたまたま UTF-8 として読めるが、U+0800 未満の文字（ؽ）になるので弾ける
+  return /[\u0080-\u07ff]/.test(decoded) ? name : decoded;
 }
 
+/** 部品の一覧（label と、その下のメッシュ番号）。glTF の findParts と同じきまりで選ぶ */
 function findParts(root: OcctNode): { label: string; nodes: OcctNode[] }[] {
   let node = root;
   while (node.children.length === 1 && node.meshes.length === 0) {
@@ -227,9 +233,10 @@ export function occtToParsed(result: OcctResult): ParsedModel {
     ],
     index: null,
   };
-  const layers: ParsedModel['layers'] = partCount >= 2
+  // 番号は Uint16 なので、部品や色が 65536 以上あるときはパネルを出さない（番号があふれて別のものとして描かれないように）
+  const layers: ParsedModel['layers'] = partCount >= 2 && partCount <= 0xffff
     ? {
-        list: [...parts.map((p) => p.label), ...(hasOther ? [OTHER_LABEL] : [])].map((label) => ({ key: `part:${label}`, label })),
+        list: [...parts.map((p) => p.label), ...(hasOther ? [OTHER_LABEL] : [])].map((label, i) => ({ key: i < parts.length ? `part:${label}` : OTHER_KEY, label })),
         face,
         overlayFace: null,
       }
@@ -237,7 +244,7 @@ export function occtToParsed(result: OcctResult): ParsedModel {
   return {
     geom,
     // 既定の灰色しか使われていないときは色パネルを出さない
-    colors: faceColor && colorList.some((c) => c !== NO_COLOR) ? { colors: colorList, faceColor } : null,
+    colors: faceColor && colorList.length <= 0xffff && colorList.some((c) => c !== NO_COLOR) ? { colors: colorList, faceColor } : null,
     overlay: null,
     layers,
   };

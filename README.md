@@ -39,7 +39,7 @@ STL / 3MF / glTF / STEP / IGES / KiCad 基板ファイルを **リアルタイ�
 
 ## 使い方
 
-- エクスプローラで `.stl` / `.3mf` / `.glb` / `.gltf` / `.step` / `.stp` / `.iges` / `.igs` を開きます。またはコマンドパレット / エクスプローラの右クリックで `JP STL Viewer: STL / 3MF / glTF / KiCad 基板をプレビューで開く` を選びます（`.kicad_pcb` は下の「KiCad 基板」の節を参照）
+- エクスプローラで `.stl` / `.3mf` / `.glb` / `.gltf` / `.step` / `.stp` / `.iges` / `.igs` を開きます。またはコマンドパレット / エクスプローラの右クリックで `JP STL Viewer: STL / 3MF / glTF / STEP / IGES / KiCad 基板をプレビューで開く` を選びます（`.kicad_pcb` は下の「KiCad 基板」の節を参照）
 - 左ドラッグで回転（裏返しても止まらず、どの向きにも回せます）、右ドラッグでパン、ホイールでズーム、`F` または「全体表示」で視点を戻します
 - 「計測」または `M` で計測モードにして、モデル上を 2 回クリックすると長さを測れます
   - 線の横に長さ（mm）と、X / Y / Z 方向それぞれの差を表示します。何本でも続けて測れます
@@ -119,6 +119,6 @@ STL の色は正式な規格ではありません。この拡張は、多くの�
 
 ## ライセンス
 
-MIT です。同梱している three.js（MIT）の著作権表示は [ThirdPartyNotices.txt](ThirdPartyNotices.txt) に載せています。STEP / IGES の読み込みに使う occt-import-js と Open CASCADE Technology は LGPL-2.1 で、`media/occt/` に別ファイルのまま同梱しています（ライセンス文も同じ場所にあります）。
+MIT です。同梱している three.js（MIT）の著作権表示は [ThirdPartyNotices.txt](ThirdPartyNotices.txt) に載せています。STEP / IGES の読み込みに使う occt-import-js は LGPL-2.1、Open CASCADE Technology は LGPL-2.1（Open CASCADE の例外つき）で、`media/occt/` に別ファイルのまま同梱しています（ライセンス文も同じ場所にあります）。
 
 開発・ビルドの情報は [docs/development.md](docs/development.md) を参照してください。
