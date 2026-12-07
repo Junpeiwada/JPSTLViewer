@@ -12,7 +12,7 @@
 
 - **対象**: `.glb` のプレビュー（テクスチャ・PBR 材質・材質の拡張）、材質プリセットでの質感の上書き、材質ごとの色の置き換え、計測、自動再読込、meshopt / Draco / KTX2 の圧縮
 - **やらないこと**: `.gltf`（ファイルが分かれた形式）。アニメーションの再生（初期の姿勢で止めて表示）。テクスチャの中の色の置き換え。`.kicad_pcb` の流れの変更
-- **関連**: [相談資料](../_temp/consult/glb_full/consult.md)（git 管理外）、[実装計画-kicad_pcb](実装計画-kicad_pcb.md)、テスト用のサンプルは `sample/`（git 管理外。出典は `sample/LICENSES.md`）
+- **関連**: [相談資料](../_temp/consult/glb_full/consult.md)（git 管理外）、[実装計画-kicad_pcb](アーカイブ/実装計画-kicad_pcb.md)、テスト用のサンプルは `sample/`（git 管理外。出典は `sample/LICENSES.md`）
 
 ### 決めたこと
 

@@ -14,7 +14,7 @@
 
 - **対象**: `.kicad_pcb` のプレビュー、KiCad が無いときの案内、「KiCad で開く」
 - **やらないこと**: GLB の材質の金属感・半透明の再現（全体を 1 つの材質プリセットで塗る）。`.kicad_pcb` を自前で解釈すること。`.glb` 単体をプレビューの対象にすること。ダブルクリックで開く既定の動きを変えること（テキストのまま）
-- **関連**: [相談資料](../temp/consult/kicad_pcb/consult.md)（git 管理外）
+- **関連**: [相談資料](../../_temp/consult/kicad_pcb/consult.md)（git 管理外）
 
 ### 決めたこと
 
@@ -113,7 +113,7 @@ node -e 'const p=require("./package.json").contributes;console.log(p.customEdito
 
 **画面**:
 
-![.kicad_pcb のプレビュー画面](images/計画-kicad_pcb-画面.svg)
+![.kicad_pcb のプレビュー画面](../images/計画-kicad_pcb-画面.svg)
 
 「KiCad で開く」はツールバーの右端で `.kicad_pcb` のときだけ出し、書き出し中は前の表示を残して下の帯に状態を出す。
 

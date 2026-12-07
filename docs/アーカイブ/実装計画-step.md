@@ -4,6 +4,7 @@
 
 | 日付 | 変更者 | 変更内容 |
 | --- | --- | --- |
+| 2026-12-07 | Junpei Wada | 0.7.0 として Marketplace に公開した。 |
 | 2026-12-07 | Junpei Wada | 実際の webview で occt が CSP（unsafe-eval）で止まったので、CAD のパネルだけ unsafe-eval を許し、二重 UTF-8 の部品名を戻すようにした。 |
 | 2026-12-07 | Junpei Wada | 波 2 でフェーズ4 と P3-3 を終え、レビューの指摘（occt の色が線形 RGB である点など）を直した。VSIX は 3.33MB。 |
 | 2026-12-07 | Junpei Wada | 波 1 でフェーズ1〜2 と P3-1・P3-2 を実装し、確認コマンドのサンプルを実物に合わせて差し替えた。 |
@@ -15,11 +16,11 @@ CAD の受け渡し形式の STEP（.step / .stp）と IGES（.iges / .igs）を
 
 - **対象**: STEP / IGES のプレビュー（形・ファイルの色・部品ごとの表示切り替え）、曲面の細かさの設定、自動再読込
 - **やらないこと**: B-rep のまま扱う計測（円の直径・面どうしの距離など。計測は三角形の頂点で行う）、稜線（エッジ）を線で描くこと、BREP（.brep）形式、PMI（寸法・公差の注記）の表示、`.kicad_pcb` と glTF の流れの変更
-- **関連**: [相談資料](../_temp/consult/step_scope/consult.md)（git 管理外）、[実装計画-glb](実装計画-glb.md)（別台帳。main.ts を共有するが、glb は 0.6.0 で実装済み）、テスト用のサンプルは `node_modules/occt-import-js/test/testfiles/`（STEP）と `sample/`（IGES。git 管理外）
+- **関連**: [相談資料](../../_temp/consult/step_scope/consult.md)（git 管理外）、[実装計画-glb](../実装計画-glb.md)（別台帳。main.ts を共有するが、glb は 0.6.0 で実装済み）、テスト用のサンプルは `node_modules/occt-import-js/test/testfiles/`（STEP）と `sample/`（IGES。git 管理外）
 
 **図**:
 
-![データの通り道](images/計画-step-データの通り道.svg)
+![データの通り道](../images/計画-step-データの通り道.svg)
 
 occt の js と wasm は手を加えずに `media/occt/` に置く。拡張がそれを読んで webview に渡し、webview が STEP / IGES 専用の Worker を blob から起こす。Worker の結果は今の `loadModel` で置く。
 
@@ -47,7 +48,7 @@ occt の js と wasm は手を加えずに `media/occt/` に置く。拡張が�
 
 ## 進捗
 
-**現在**: 全フェーズ完了（目視の確認と IGES の試料での確認が残り）
+**現在**: 全フェーズ完了。0.7.0 で Marketplace に公開済み（目視の確認と著作権者の表記の確認が残り）
 
 | フェーズ | 状態 | 完了 | 備考 |
 | --- | --- | --- | --- |
@@ -106,7 +107,7 @@ node Tools/CheckCad/check.mjs sample/*.igs
 
 **図**:
 
-![occt の結果から ParsedModel へ](images/計画-step-occtからParsedModel.svg)
+![occt の結果から ParsedModel へ](../images/計画-step-occtからParsedModel.svg)
 
 部品は「子が 2 つ以上ある段の子」。色は B-rep の面の色、メッシュの色、灰色の順に採る。どちらも三角形ごとの番号にして、今の色パネルと層パネルにそのまま渡す。
 
@@ -178,7 +179,7 @@ grep -c "STEP" README.md && grep -c "occt-import-js" ThirdPartyNotices.txt
 
 - [ ] `occt-import-js` の STEP サンプルと `sample/` の IGES が、色・部品つきで表示・計測できる
 - [ ] STL・3MF・glTF・`.kicad_pcb` の流れが変わっていない
-- [ ] `npm run compile` と `npm run package` がエラーなしで終わり、VSIX に `media/occt/` が入り、`node_modules/` が入らない
+- [x] `npm run compile` と `npm run package` がエラーなしで終わり、VSIX に `media/occt/` が入り、`node_modules/` が入らない
 
 ## 注意点
 
