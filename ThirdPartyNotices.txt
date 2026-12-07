@@ -1,4 +1,4 @@
-JP STL Viewer には次のサードパーティのソフトウェアが含まれています（media/webview.js に同梱）。
+JP STL Viewer には次のサードパーティのソフトウェアが含まれています（three.js は media/webview.js に、occt-import-js は media/occt/ に別ファイルで同梱）。
 This extension bundles the following third-party software.
 
 ================================================================
@@ -26,3 +26,25 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+================================================================
+occt-import-js (https://github.com/kovacsv/occt-import-js) — LGPL-2.1
+================================================================
+
+Version 0.0.23. Copyright (c) Viktor Kovacs and contributors.
+
+STEP / IGES ファイルを読むために使っています。改変せず、media/occt/occt-import-js.js と
+media/occt/occt-import-js.wasm に別ファイルで同梱しています（media/webview.js には含めていません）。
+GNU Lesser General Public License, version 2.1 の全文は
+media/occt/license.occt-import-js.txt にあります。
+
+================================================================
+Open CASCADE Technology (https://dev.opencascade.org) — LGPL-2.1 with exception
+================================================================
+
+Copyright (c) Open CASCADE SAS.
+
+occt-import-js が OpenCASCADE をコンパイルした WebAssembly (media/occt/occt-import-js.wasm) として含まれます。
+Open CASCADE Technology は GNU Lesser General Public License, version 2.1 に
+Open CASCADE の例外（Open CASCADE exception）を加えた条件で配布されています。
+ライセンス文は media/occt/license.occt.txt にあります。

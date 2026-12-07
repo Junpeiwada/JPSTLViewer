@@ -14,6 +14,9 @@ import { disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
 import { fromGeomData, parseModel, type ParsedModel } from './parse';
 import type { ParseRequest } from './parseWorker';
+import cadWorkerCode from 'cad-worker-code';
+import type { CadKind, CadQuality } from './cad';
+import type { CadWorkerRequest, CadWorkerResponse } from './cadWorker';
 
 declare function acquireVsCodeApi(): { postMessage(msg: unknown): void; getState(): unknown; setState(state: unknown): void };
 const vscode = acquireVsCodeApi();
@@ -37,6 +40,7 @@ interface Config {
   creaseAngle: number;
   floatRatio: number; // 床から浮かせる量（モデル半径に対する割合）
   periodicRedraw: boolean; // 一定間隔で描き直す（白くなる不具合の対策。切ると原因を調べやすい）
+  cadQuality: CadQuality; // STEP / IGES の曲面の分割の細かさ
 }
 
 // ===== 見た目の定数 ===================================================
@@ -156,7 +160,7 @@ function log(message: string) {
 window.addEventListener('error', (e) => showError(e.error ?? e.message));
 window.addEventListener('unhandledrejection', (e) => showError(e.reason));
 
-const DEFAULT_CONFIG: Config = { creaseAngle: 30, floatRatio: 0.05, periodicRedraw: true };
+const DEFAULT_CONFIG: Config = { creaseAngle: 30, floatRatio: 0.05, periodicRedraw: true, cadQuality: 'normal' };
 let config: Config = { ...DEFAULT_CONFIG };
 let look: Look = { ...DEFAULT_LOOK };
 let lastData: Uint8Array | null = null;
@@ -165,6 +169,8 @@ let stlHasColors = false; // 読み込んだファイルに色が埋め込まれ
 let layers: GlbLayers | null = null; // 読み込んだ基板の層の分け方（STL / 3MF は null）
 let palette: StlPalette | null = null; // 読み込んだファイルの色の一覧と、三角形ごとの色の番号
 let isGltf = false; // .glb / .gltf を開いている（GLTFLoader で読み、ファイルの材質で描ける）
+let cad: CadKind | null = null; // 開いているファイルが STEP / IGES か（それ以外は null）
+let occt: { js: string; wasm: Uint8Array } | null = null; // STEP / IGES を読む OpenCascade（cad のときだけ届く）
 let gltfModel: GltfModel | null = null; // 読み込んだ glTF（STL / 3MF / 基板は null）
 let lastResources: Record<string, Uint8Array> | undefined; // glTF が参照する外部ファイル（拡張が読んで添える）
 let lastMissing: string[] = []; // glTF が参照しているのに見つからなかったファイル
@@ -539,11 +545,14 @@ function buildLayerRows() {
   const items = layerItems();
   ui.layersBtn.hidden = !items;
   // glTF では同じパネルで部品を切り替える
-  ui.layersBtn.textContent = gltfModel ? '部品' : '層';
+  const asParts = !!gltfModel || cad !== null;
+  ui.layersBtn.textContent = asParts ? '部品' : '層';
   ui.layersBtn.title = gltfModel
     ? '部品（glTF のノード）ごとに表示・非表示を切り替える'
-    : '基板の層（部品・シルク・銅など）を表示・非表示にする';
-  ui.layersAll.title = gltfModel ? '隠した部品をすべて表示する' : '隠した層をすべて表示する';
+    : cad !== null
+      ? '部品（STEP / IGES の形状や色のまとまり）ごとに表示・非表示を切り替える'
+      : '基板の層（部品・シルク・銅など）を表示・非表示にする';
+  ui.layersAll.title = asParts ? '隠した部品をすべて表示する' : '隠した層をすべて表示する';
   if (!items) {
     ui.layers.hidden = true;
     ui.layersBtn.classList.remove('active');
@@ -581,7 +590,7 @@ function applyLayerVisibility() {
     requestRaster();
     return;
   }
-  const apply = (geom: THREE.BufferGeometry, faces: Uint8Array | null) => {
+  const apply = (geom: THREE.BufferGeometry, faces: Uint8Array | Uint16Array | null) => {
     const count = geom.attributes.position?.count ?? 0;
     // 三角形の数が合わない（想定外の並び）ときは、ずれた表示にならないよう全部見せる
     if (!layers || !faces || faces.length * 3 !== count) {
@@ -1206,6 +1215,92 @@ function createWorker(): Worker | null {
   }
 }
 
+// ---- 解析（CAD 用 Worker）----
+// STEP / IGES は OpenCascade（wasm）を積んだ専用の Worker で読む。メインスレッドでは読まない。
+// 開いたときだけ作り、再読込では init 済みの Worker を使い回す
+let cadWorker: Worker | undefined; // undefined は未作成（起こせなかったときも未作成のままで、次の読み込みで作り直しを試す）
+let pendingCad: { id: number; resolve: (m: ParsedModel | null) => void; reject: (e: Error) => void } | null = null;
+let cadWorkerUrl: string | undefined; // occt.js と Worker の JS をつないだ blob。作り直すたびに作らないよう使い回す
+const CAD_WORKER_FAILED = 'STEP / IGES を読むための Worker を起動できませんでした';
+
+function createCadWorker(): Worker | undefined {
+  if (!occt) {
+    return undefined;
+  }
+  let w: Worker | undefined;
+  try {
+    cadWorkerUrl ??= URL.createObjectURL(new Blob([occt.js, '\n;\n', cadWorkerCode], { type: 'text/javascript' }));
+    const created = new Worker(cadWorkerUrl);
+    w = created;
+    created.onmessage = (e: MessageEvent<CadWorkerResponse>) => {
+      const p = pendingCad;
+      if (!p || p.id !== e.data.id) {
+        return;
+      }
+      pendingCad = null;
+      if (e.data.model) {
+        p.resolve(e.data.model);
+      } else {
+        // occt（emscripten）は途中で抜けるとヒープが壊れていることがある。読めなかっただけでも Worker を作り直す
+        if (cadWorker === created) {
+          created.terminate();
+          cadWorker = undefined;
+        }
+        p.reject(new Error(e.data.error ?? '不明なエラー'));
+      }
+    };
+    created.onerror = (e) => {
+      e.preventDefault();
+      if (cadWorker !== created) {
+        return; // 作り直す前の古い Worker のもの
+      }
+      log(`CAD の Worker が使えない: ${e.message || '起動できなかった'}`);
+      created.terminate();
+      cadWorker = undefined; // 次の読み込みで作り直す
+      const p = pendingCad;
+      pendingCad = null;
+      p?.reject(new Error(CAD_WORKER_FAILED));
+    };
+    // wasm は作り直すたびに送るので、元は手放さず写しを手渡す
+    const wasm = occt.wasm.slice();
+    const init: CadWorkerRequest = { type: 'init', wasm };
+    created.postMessage(init, [wasm.buffer]);
+    return created;
+  } catch (err) {
+    log(`CAD の Worker を作れない: ${err instanceof Error ? err.message : err}`);
+    w?.terminate();
+    return undefined;
+  }
+}
+
+/** STEP / IGES を解析する。もっと新しい解析を頼まれて捨てられたら null */
+function parseCad(id: number, data: Uint8Array, kind: CadKind): Promise<ParsedModel | null> {
+  if (!occt) {
+    return Promise.reject(new Error('STEP / IGES を読むための部品（media/occt）が見つかりません'));
+  }
+  if (pendingCad) {
+    // 前の解析はもう要らない。Worker ごと止めて作り直す（init からやり直し）
+    pendingCad.resolve(null);
+    pendingCad = null;
+    cadWorker?.terminate();
+    cadWorker = undefined;
+  }
+  if (!cadWorker) {
+    cadWorker = createCadWorker();
+  }
+  const w = cadWorker;
+  if (!w) {
+    return Promise.reject(new Error(CAD_WORKER_FAILED));
+  }
+  return new Promise((resolve, reject) => {
+    pendingCad = { id, resolve, reject };
+    // lastData は設定の変更で解析し直すのに残すので、写しを手渡す
+    const copy = data.slice();
+    const req: CadWorkerRequest = { type: 'parse', id, data: copy, kind, quality: config.cadQuality };
+    w.postMessage(req, [copy.buffer]);
+  });
+}
+
 /** 一度描かせてから進む（重い処理の前に、読み込み中の表示を画面に出しておく） */
 function nextFrame(): Promise<void> {
   return new Promise<void>((r) => {
@@ -1251,12 +1346,13 @@ function parse(id: number, data: Uint8Array): Promise<ParsedModel | null> {
  */
 async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed' | 'superseded'> {
   const id = ++parseSeq;
+  const parsingMessage = cad ? PARSING_CAD : PARSING;
   // モデルが無いときは中央に段階を出す。再読込はモデルを出したまま、時間がかかったときだけ下の帯に出す
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   if (hasModel) {
-    slowTimer = setTimeout(() => setStatus(PARSING), RELOAD_STATUS_DELAY_MS);
+    slowTimer = setTimeout(() => setStatus(parsingMessage), RELOAD_STATUS_DELAY_MS);
   } else {
-    setStatus(PARSING);
+    setStatus(parsingMessage);
   }
   const started = performance.now();
   try {
@@ -1273,6 +1369,15 @@ async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed
       }
       loadGltfModel(g, fit);
       log(`glTF の読み込みと配置: ${Math.round(performance.now() - started)}ms・${g.meshes.length} メッシュ・${g.parts.length} 部品${g.textured ? '・テクスチャあり' : ''}`);
+      return 'done';
+    }
+    if (cad) {
+      const parsed = await parseCad(id, data, cad);
+      if (parsed === null || id !== parseSeq) {
+        return 'superseded';
+      }
+      loadModel(parsed, fit);
+      log(`CAD の解析と配置（${cad}・${config.cadQuality}）: ${Math.round(performance.now() - started)}ms`);
       return 'done';
     }
     const parsed = await parse(id, data);
@@ -1292,7 +1397,7 @@ async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed
     return 'failed';
   } finally {
     clearTimeout(slowTimer);
-    if (id === parseSeq && statusMessage === PARSING) {
+    if (id === parseSeq && (statusMessage === PARSING || statusMessage === PARSING_CAD)) {
       setStatus('');
     }
   }
@@ -1301,6 +1406,7 @@ async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed
 // 読み込みの段階の文言
 const RECEIVING = 'ファイルを受け取り中…';
 const PARSING = '形を組み立て中…';
+const PARSING_CAD = '曲面を分割しています…'; // STEP / IGES の解析中
 const RELOAD_STATUS_DELAY_MS = 400; // 再読込がこれより長くかかったら下の帯に出す
 
 // 状態表示。モデルがまだ無いときは画面の中央に（点 3 つ・段階・ファイル名）、あるときは下の帯に出す。
@@ -1417,6 +1523,20 @@ window.addEventListener('message', (event) => {
         ui.name.textContent = msg.name; // 読み込み中の表示（setStatus が毎回読む）に、届く前からファイル名を出す
       }
       isGltf = !!msg.isGltf;
+      cad = msg.cad === 'step' || msg.cad === 'iges' ? msg.cad : null;
+      if (cad && msg.occt) {
+        const wasm = toBytes(msg.occt.wasm);
+        occt = { js: msg.occt.js, wasm };
+      }
+      if (cad) {
+        // CAD のファイルでは STL 用の Worker は使わない（parse() は呼ばれない）。未作成に戻す
+        worker?.terminate();
+        worker = undefined;
+        // ファイルが届くまでの間に wasm の初期化を済ませる
+        if (occt && !cadWorker) {
+          cadWorker = createCadWorker();
+        }
+      }
       // glTF だけ「ファイルの材質」を選べる。初めて開く glTF はファイルの材質で始める
       if (isGltf && !ui.material.querySelector(`option[value="${FILE_MATERIAL}"]`)) {
         ui.material.add(new Option('ファイルの材質', FILE_MATERIAL), 0);
@@ -1434,9 +1554,11 @@ window.addEventListener('message', (event) => {
       break;
     case 'config': {
       // glTF はファイルの法線を使うので、陰影の角度が変わっても読み直さない
-      const creaseChanged = msg.config.creaseAngle !== config.creaseAngle && !isGltf;
+      // STEP / IGES は陰影の角度ではなく、曲面の分割の細かさで読み直す
+      const creaseChanged = msg.config.creaseAngle !== config.creaseAngle && !isGltf && !cad;
+      const cadQualityChanged = !!cad && (msg.config.cadQuality ?? DEFAULT_CONFIG.cadQuality) !== config.cadQuality;
       config = { ...DEFAULT_CONFIG, ...msg.config };
-      if (creaseChanged && lastData) {
+      if ((creaseChanged || cadQualityChanged) && lastData) {
         void loadLastData(!hasModel); // 最初の読み込みの途中で変わったときは、全体表示もこちらで行う
       } else if (hasModel) {
         layoutScene();
@@ -1460,7 +1582,7 @@ window.addEventListener('message', (event) => {
       break;
     case 'status':
       // 書き出しが済んだ合図（空）は、届いた GLB の解析中なら「形を組み立て中…」を消さない
-      if (!msg.message && statusMessage === PARSING) {
+      if (!msg.message && (statusMessage === PARSING || statusMessage === PARSING_CAD)) {
         break;
       }
       setStatus(msg.message, msg.expectedMs);

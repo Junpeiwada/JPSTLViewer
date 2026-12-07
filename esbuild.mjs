@@ -1,22 +1,24 @@
 // webview 側（Three.js）を 1 本の JS に束ねる。
 // 拡張を CDN に依存させず、オフラインでも動かすため。
 import * as esbuild from 'esbuild';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 const watch = process.argv.includes('--watch');
 
 /**
- * 解析の Worker（src/webview/parseWorker.ts）を別に束ね、その JS を文字列として main.ts に埋め込む。
- * main.ts は `import code from 'parse-worker-code'` で受け取り、blob から Worker を起動する。
+ * Worker（src/webview/ の entry）を別に束ね、その JS を文字列として main.ts に埋め込むプラグインを作る。
+ * main.ts は `import code from '<name>'` で受け取り、blob から Worker を起動する。
  * 別ファイルで配ると webview から読むのに CSP の connect-src が要り、HTML と JS の版ずれにも弱いので、1 本にまとめる
  */
-const parseWorkerPlugin = {
-  name: 'parse-worker-code',
+const workerCodePlugin = (name, entry) => ({
+  name,
   setup(build) {
-    build.onResolve({ filter: /^parse-worker-code$/ }, (args) => ({ path: args.path, namespace: 'parse-worker-code' }));
-    build.onLoad({ filter: /.*/, namespace: 'parse-worker-code' }, async () => {
+    const filter = new RegExp(`^${name}$`);
+    build.onResolve({ filter }, (args) => ({ path: args.path, namespace: name }));
+    build.onLoad({ filter: /.*/, namespace: name }, async () => {
       const result = await esbuild.build({
-        entryPoints: ['src/webview/parseWorker.ts'],
+        entryPoints: [entry],
         bundle: true,
         format: 'iife',
         target: 'es2020',
@@ -33,7 +35,26 @@ const parseWorkerPlugin = {
       };
     });
   },
-};
+});
+
+const parseWorkerPlugin = workerCodePlugin('parse-worker-code', 'src/webview/parseWorker.ts');
+const cadWorkerPlugin = workerCodePlugin('cad-worker-code', 'src/webview/cadWorker.ts');
+
+/**
+ * occt-import-js（STEP / IGES の読み込み）の本体・wasm・ライセンスを、そのまま media/occt/ に置く。
+ * 拡張機能が同梱して配るため。ビルドのたびに（watch でも最初に 1 回）コピーする
+ */
+const occtFiles = ['occt-import-js.js', 'occt-import-js.wasm', 'license.occt-import-js.txt', 'license.occt.txt'];
+fs.mkdirSync('media/occt', { recursive: true });
+for (const f of occtFiles) {
+  try {
+    fs.copyFileSync(path.join('node_modules/occt-import-js/dist', f), path.join('media/occt', f));
+  } catch (err) {
+    throw new Error(
+      `occt-import-js が node_modules にありません。npm install を実行してください（${f}: ${err instanceof Error ? err.message : String(err)}）`,
+    );
+  }
+}
 
 const options = {
   entryPoints: ['src/webview/main.ts'],
@@ -44,7 +65,7 @@ const options = {
   sourcemap: false,
   outfile: 'media/webview.js',
   logLevel: 'info',
-  plugins: [parseWorkerPlugin],
+  plugins: [parseWorkerPlugin, cadWorkerPlugin],
 };
 
 if (watch) {

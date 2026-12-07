@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" font-family="sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+  <rect width="100%" height="100%" fill="#FFFFFF"/>
+  <text x="24" y="36" font-size="18" font-weight="bold" fill="#202124">occt の結果を ParsedModel に写す（cad.ts）</text>
+
+  <text x="24" y="72" font-size="14" font-weight="bold" fill="#202124">occt の結果</text>
+  <text x="600" y="72" font-size="14" font-weight="bold" fill="#202124">ParsedModel（STL / 3MF と同じ形）</text>
+
+  <!-- 左: 部品の木 -->
+  <rect x="24" y="88" width="304" height="152" rx="8" fill="#FEF3E2" stroke="#E08A00" stroke-width="2"/>
+  <text x="40" y="112" font-size="14" fill="#202124">root（部品の木）</text>
+  <text x="56" y="136" font-size="12" fill="#5F6368">└ 組立（子が 1 つ）… 下へたどる</text>
+  <text x="72" y="158" font-size="12" fill="#202124">├ 部品 A　meshes: [0]</text>
+  <text x="72" y="180" font-size="12" fill="#202124">├ 部品 B　meshes: [1, 2]</text>
+  <text x="72" y="202" font-size="12" fill="#202124">└ 部品 A　meshes: [3]</text>
+  <text x="56" y="226" font-size="12" fill="#5F6368">子が 2 つ以上の段の子 ＝ 部品</text>
+
+  <!-- 左: メッシュ -->
+  <rect x="24" y="272" width="304" height="152" rx="8" fill="#FEF3E2" stroke="#E08A00" stroke-width="2"/>
+  <text x="40" y="296" font-size="14" fill="#202124">meshes[i]</text>
+  <text x="56" y="320" font-size="12" fill="#202124">position・normal・index（JS の配列）</text>
+  <text x="56" y="342" font-size="12" fill="#202124">color: [r, g, b]（無いこともある）</text>
+  <text x="56" y="364" font-size="12" fill="#202124">brep_faces: [{ first, last, color }]</text>
+  <text x="56" y="388" font-size="12" fill="#5F6368">first〜last ＝ その面の三角形の範囲</text>
+  <text x="56" y="408" font-size="12" fill="#5F6368">単位は mm（linearUnit）・Z 上向き</text>
+
+  <!-- 右 -->
+  <rect x="600" y="208" width="336" height="96" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="616" y="232" font-size="14" fill="#202124">geom</text>
+  <text x="632" y="256" font-size="12" fill="#202124">非インデックスの position・normal</text>
+  <text x="632" y="278" font-size="12" fill="#5F6368">X 軸で -90° 回して Y 上向きに</text>
+  <text x="632" y="296" font-size="12" fill="#5F6368">法線は occt のもの（creaseAngle は当てない）</text>
+
+  <rect x="600" y="328" width="336" height="96" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="616" y="352" font-size="14" fill="#202124">colors / faceColor</text>
+  <text x="632" y="376" font-size="12" fill="#202124">colors: ['#rrggbb', …]（重複なし）</text>
+  <text x="632" y="396" font-size="12" fill="#202124">faceColor: 三角形ごとの色番号</text>
+  <text x="632" y="416" font-size="12" fill="#5F6368">色が 1 つも無いファイルは null</text>
+
+  <rect x="600" y="88" width="336" height="96" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="616" y="112" font-size="14" fill="#202124">layers</text>
+  <text x="632" y="136" font-size="12" fill="#202124">list: [{ key: 'part:部品 A', label }, …]</text>
+  <text x="632" y="156" font-size="12" fill="#202124">face: 三角形ごとの部品番号（Uint16）</text>
+  <text x="632" y="174" font-size="12" fill="#5F6368">部品が 1 つなら null（パネルを出さない）</text>
+
+  <!-- 矢印 -->
+  <line x1="328" y1="164" x2="596" y2="136" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="462" y="138" font-size="12" fill="#5F6368" text-anchor="middle">部品の番号</text>
+  <line x1="328" y1="320" x2="596" y2="256" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="462" y="272" font-size="12" fill="#5F6368" text-anchor="middle">添字を展開</text>
+  <line x1="328" y1="376" x2="596" y2="376" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="462" y="364" font-size="12" fill="#5F6368" text-anchor="middle">面の色 ＞ メッシュの色 ＞ 灰</text>
+
+  <text x="24" y="456" font-size="12" fill="#5F6368">同じ名前の部品は「部品 A #2」のように番号を付ける（glTF の部品と同じきまり）。</text>
+</svg>

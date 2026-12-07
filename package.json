@@ -1,7 +1,7 @@
 {
   "name": "jpstlviewer",
   "displayName": "JP STL Viewer",
-  "description": "STL / 3MF / glTF（.glb / .gltf）/ KiCad 基板（.kicad_pcb）を PBR（環境光 IBL・ソフトシャドウ・AO）で高品位にリアルタイムプレビューする VSCode 拡張。材質プリセットつき、ファイルの更新で自動リロード。",
+  "description": "STL / 3MF / glTF（.glb / .gltf）/ STEP / IGES / KiCad 基板（.kicad_pcb）を PBR（環境光 IBL・ソフトシャドウ・AO）で高品位にリアルタイムプレビューする VSCode 拡張。材質プリセットつき、ファイルの更新で自動リロード。",
   "version": "0.6.0",
   "publisher": "junpeiwada",
   "icon": "images/icon.png",
@@ -23,6 +23,10 @@
     "3mf",
     "glb",
     "gltf",
+    "step",
+    "stp",
+    "iges",
+    "igs",
     "kicad",
     "pcb",
     "3d",
@@ -60,6 +64,30 @@
           },
           {
             "filenamePattern": "*.GLTF"
+          },
+          {
+            "filenamePattern": "*.step"
+          },
+          {
+            "filenamePattern": "*.STEP"
+          },
+          {
+            "filenamePattern": "*.stp"
+          },
+          {
+            "filenamePattern": "*.STP"
+          },
+          {
+            "filenamePattern": "*.iges"
+          },
+          {
+            "filenamePattern": "*.IGES"
+          },
+          {
+            "filenamePattern": "*.igs"
+          },
+          {
+            "filenamePattern": "*.IGS"
           }
         ],
         "priority": "default"
@@ -78,7 +106,7 @@
     "commands": [
       {
         "command": "jpstlviewer.open",
-        "title": "JP STL Viewer: STL / 3MF / glTF / KiCad 基板をプレビューで開く"
+        "title": "JP STL Viewer: STL / 3MF / glTF / STEP / IGES / KiCad 基板をプレビューで開く"
       },
       {
         "command": "jpstlviewer.openInKicad",
@@ -94,7 +122,7 @@
       "explorer/context": [
         {
           "command": "jpstlviewer.open",
-          "when": "resourceExtname =~ /^\\.(stl|3mf|glb|gltf|kicad_pcb)$/i",
+          "when": "resourceExtname =~ /^\\.(stl|3mf|glb|gltf|step|stp|iges|igs|kicad_pcb)$/i",
           "group": "navigation"
         },
         {
@@ -120,6 +148,21 @@
           "minimum": 0,
           "maximum": 1,
           "description": "モデルを床から浮かせる量（モデルの外接球の半径に対する割合）。大きさに比例するので、どの大きさのモデルでも同じ浮き具合に見える。0 で接地"
+        },
+        "jpstlviewer.cadQuality": {
+          "type": "string",
+          "enum": [
+            "coarse",
+            "normal",
+            "fine"
+          ],
+          "enumDescriptions": [
+            "粗い。三角形が少なく速い。曲面の角が見えることがある",
+            "標準。速さと滑らかさのバランス",
+            "細かい。曲面が滑らかだが、三角形が増えて重くなる"
+          ],
+          "default": "normal",
+          "description": "STEP / IGES の曲面を三角形に分けるときの細かさ"
         },
         "jpstlviewer.kicadCliPath": {
           "type": "string",
@@ -150,6 +193,7 @@
     "@types/vscode": "1.85.0",
     "@vscode/vsce": "^4.1.1",
     "esbuild": "0.28.2",
+    "occt-import-js": "0.0.23",
     "three": "0.186.1",
     "typescript": "^5.4.0"
   }

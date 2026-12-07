@@ -18,8 +18,8 @@ const DEFAULT_COLOR = '#ffffff'; // 材質なしのプリミティブ（glTF の
 export interface GlbLayer { key: string; label: string; }
 export interface GlbLayers {
   list: GlbLayer[];               // 表示する順（上から）。三角形が 1 つ以上ある層だけ
-  face: Uint8Array;               // 本体の三角形ごとの層の番号（list の添字）
-  overlayFace: Uint8Array | null; // 重ねる層の三角形ごとの層の番号（overlay が null なら null）
+  face: Uint8Array | Uint16Array; // 本体の三角形ごとの層の番号（list の添字）
+  overlayFace: Uint8Array | Uint16Array | null; // 重ねる層の三角形ごとの層の番号（overlay が null なら null）
 }
 
 /** 本体（ThreeMfMesh）と、BLEND の材質だけを集めた重ねる層。重ねる層の faceColor も本体と同じ colors の番号を指す */

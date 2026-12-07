@@ -65,7 +65,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('jpstlviewer.open', (uri?: vscode.Uri) => {
       const target = uri ?? vscode.window.activeTextEditor?.document.uri;
       if (!target) {
-        vscode.window.showWarningMessage('開く STL / 3MF / glTF / KiCad 基板のファイルを選んでください');
+        vscode.window.showWarningMessage('開く STL / 3MF / glTF / STEP / IGES / KiCad 基板のファイルを選んでください');
         return;
       }
       vscode.commands.executeCommand('vscode.openWith', target, isPcbUri(target) ? PCB_VIEW_TYPE : VIEW_TYPE);
@@ -90,6 +90,18 @@ function isPcbUri(uri: vscode.Uri): boolean {
 /** .glb / .gltf は three の GLTFLoader で読む（.kicad_pcb の書き出しの GLB は従来の読み方のまま） */
 function isGltfUri(uri: vscode.Uri): boolean {
   return /\.(glb|gltf)$/i.test(uri.path);
+}
+
+/** STEP / IGES は webview の occt-import-js（WASM）で読む。拡張子で種類を決める */
+function cadKindOf(uri: vscode.Uri): 'step' | 'iges' | null {
+  if (/\.(step|stp)$/i.test(uri.path)) return 'step';
+  if (/\.(iges|igs)$/i.test(uri.path)) return 'iges';
+  return null;
+}
+
+/** CAD の分割の細かさ。不正な値は normal にする */
+function cadQualityOf(value: string): 'coarse' | 'normal' | 'fine' {
+  return value === 'coarse' || value === 'fine' ? value : 'normal';
 }
 
 /** アクティブなタブが KiCad 基板のプレビューか .kicad_pcb のテキストなら、その uri */
@@ -128,6 +140,40 @@ function isCompleteFile(data: Uint8Array): boolean {
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const triangles = view.getUint32(80, true);
   return 84 + triangles * 50 === data.byteLength;
+}
+
+/** 末尾の空白・改行・NUL・0x1A（DOS の EOF）を除いた終端の位置を返す */
+function trimmedEnd(data: Uint8Array): number {
+  let end = data.byteLength;
+  while (end > 0) {
+    const c = data[end - 1];
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x00 || c === 0x1a) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return end;
+}
+
+/** STEP は末尾に ISO-10303-21 の終端 END-ISO-10303-21; が書かれて終わる。無ければ書き込み途中 */
+function isCompleteStep(data: Uint8Array): boolean {
+  const end = trimmedEnd(data);
+  // 第 3 版の署名の節が終端の後ろに来ることがあるので、窓は広めに取る
+  const tail = new TextDecoder().decode(data.subarray(Math.max(0, end - 4096), end));
+  return /END-ISO-10303-21\s*;/.test(tail);
+}
+
+/**
+ * IGES は固定長 80 桁のレコードで、最後のレコード（終了セクション）の 73 桁目（添字 72）が T。無ければ書き込み途中。
+ * 改行のない固定長のファイルもあるので、改行が無ければ末尾から 80 文字ぶんを最後のレコードとする
+ */
+function isCompleteIges(data: Uint8Array): boolean {
+  const end = trimmedEnd(data);
+  const tail = new TextDecoder().decode(data.subarray(Math.max(0, end - 256), end));
+  const lines = tail.split(/\r\n|\r|\n/);
+  const last = lines.length > 1 ? lines[lines.length - 1] : tail.slice(-80);
+  return last.length > 72 && last[72] === 'T';
 }
 
 /** 3MF（ZIP）の判定。webview 側（threemf.ts の isZip）にも同じ判定がある */
@@ -225,6 +271,29 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
   private readonly glbCache: GlbCache;
 
+  // media/occt の js と wasm。STEP / IGES を開くときに一度だけ読み、Promise を覚えて使い回す
+  private occtLoading: Promise<{ js: string; wasm: Uint8Array } | undefined> | undefined;
+
+  private loadOcct(): Promise<{ js: string; wasm: Uint8Array } | undefined> {
+    this.occtLoading ??= (async () => {
+      try {
+        const dir = vscode.Uri.joinPath(this.context.extensionUri, 'media', 'occt');
+        const [js, wasm] = await Promise.all([
+          vscode.workspace.fs.readFile(vscode.Uri.joinPath(dir, 'occt-import-js.js')),
+          vscode.workspace.fs.readFile(vscode.Uri.joinPath(dir, 'occt-import-js.wasm')),
+        ]);
+        // readFile は Buffer を返すので、素の Uint8Array に写してから送る
+        return { js: new TextDecoder().decode(js), wasm: new Uint8Array(wasm) };
+      } catch (err) {
+        this.log.error(`media/occt を読めなかった（STEP / IGES は表示できない）: ${err}`);
+        // 読めなかった結果は覚えない（ビルドし直した後に開き直せば拾えるように）
+        this.occtLoading = undefined;
+        return undefined;
+      }
+    })();
+    return this.occtLoading;
+  }
+
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.LogOutputChannel,
@@ -239,11 +308,11 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
   async resolveCustomEditor(document: vscode.CustomDocument, panel: vscode.WebviewPanel): Promise<void> {
     const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, 'media');
     panel.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] };
-    panel.webview.html = this.buildHtml(panel.webview, mediaRoot);
-
     const uri = document.uri;
     const isPcb = isPcbUri(uri);
     const isGltf = isGltfUri(uri);
+    const cad = cadKindOf(uri);
+    panel.webview.html = this.buildHtml(panel.webview, mediaRoot, cad !== null);
     // 実行中の KiCad 書き出し。新しい書き出しの開始・裏に回る・閉じるで中断する
     let exporting: AbortController | undefined;
     const abortExport = () => {
@@ -457,7 +526,13 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             log(`${kind} を破棄（読んでいる間に webview が替わった: 世代 ${gen} → ${generation}）`);
             return;
           }
-          const complete = isGltf ? isCompleteGltf(data) : isCompleteFile(data);
+          const complete = isGltf
+            ? isCompleteGltf(data)
+            : cad === 'step'
+              ? isCompleteStep(data)
+              : cad === 'iges'
+                ? isCompleteIges(data)
+                : isCompleteFile(data);
           if (complete || attempt === RETRY_COUNT) {
             // glTF が参照する .bin や画像も読んで添える（webview はファイルを読めない）
             const { resources, missing } = isGltf ? await readGltfResources(data) : { resources: undefined, missing: [] };
@@ -529,24 +604,33 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       }
     });
 
-    panel.webview.onDidReceiveMessage((msg) => {
+    panel.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
         case 'log':
           log(`webview: ${msg.message}`);
           break;
-        case 'ready':
+        case 'ready': {
           ready = true;
           generation++;
           webviewId++;
+          const id = webviewId;
           log(`ready（世代 ${generation}・個体 ${webviewId}）`);
           changedWhileHidden = false;
           clearTimeout(timer);
           timer = undefined;
+          // STEP / IGES のときだけ occt を載せる（読めなければ載せず、webview が案内を出す）
+          const occt = cad ? await this.loadOcct() : undefined;
+          if (disposed || !ready || id !== webviewId) {
+            log(`init を破棄（occt を読んでいる間に閉じた、または webview が替わった: 個体 ${id} → ${webviewId}）`);
+            break;
+          }
           panel.webview.postMessage({
             type: 'init',
             config: this.readConfig(),
             isPcb,
             isGltf,
+            cad,
+            occt,
             // 初めて開くファイルか。glTF は初めてなら、最後に使った材質ではなく「ファイルの材質」で始める
             hasFileLook: uri.toString() in this.fileLooks(),
             name: uri.path.split('/').pop(), // 読み込み中の表示に、データが届く前からファイル名を出す
@@ -554,6 +638,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           });
           send('load');
           break;
+        }
         case 'openKicadDownload':
           vscode.env.openExternal(vscode.Uri.parse(KICAD_DOWNLOAD_URL));
           break;
@@ -586,7 +671,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           clearTimeout(timer);
           timer = undefined;
           // buildHtml は毎回ちがう nonce を入れるので HTML が変わり、webview が読み込み直される
-          panel.webview.html = this.buildHtml(panel.webview, mediaRoot);
+          panel.webview.html = this.buildHtml(panel.webview, mediaRoot, cad !== null);
           break;
       }
     });
@@ -696,10 +781,12 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       creaseAngle: c.get<number>('creaseAngle', 30),
       floatRatio: c.get<number>('floatRatio', 0.05),
       periodicRedraw: c.get<boolean>('periodicRedraw', true),
+      cadQuality: cadQualityOf(c.get<string>('cadQuality', 'normal')),
     };
   }
 
-  private buildHtml(webview: vscode.Webview, mediaRoot: vscode.Uri): string {
+  /** allowEval: STEP / IGES のパネルだけ true。occt（emscripten の embind）が関数を new Function で作るため */
+  private buildHtml(webview: vscode.Webview, mediaRoot: vscode.Uri, allowEval: boolean): string {
     const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join('');
     const script = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'webview.js'));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'webview.css'));
@@ -708,7 +795,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       `img-src ${webview.cspSource} blob: data:`,
       `style-src ${webview.cspSource}`,
       // wasm-unsafe-eval は WebAssembly のコンパイルだけを許す（JS の eval は許さない）。glTF の meshopt 圧縮の展開に使う
-      `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'`,
+      // STEP / IGES のパネルだけ unsafe-eval も許す。occt-import-js の embind が呼び出しの関数を new Function で作るため。
+      // 読み込む script は nonce 付きの webview.js だけなので、ほかのパネル（STL・glTF・基板）は厳しいまま残す
+      `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'${allowEval ? " 'unsafe-eval'" : ''}`,
       // 解析の Worker は webview.js に埋め込んだ JS を blob から起動する
       'worker-src blob:',
       // glTF の埋め込みバッファ・テクスチャは GLTFLoader が blob: / data: から fetch で読む

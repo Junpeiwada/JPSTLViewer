@@ -14,9 +14,11 @@
   - [STL の色の読み方](#stl-の色の読み方)
   - [3MF の読み方](#3mf-の読み方)
   - [KiCad 基板の読み方](#kicad-基板の読み方)
+  - [STEP / IGES の読み方](#step--iges-の読み方)
   - [webview への STL の渡し方](#webview-への-stl-の渡し方)
   - [裏のタブと GPU コンテキスト](#裏のタブと-gpu-コンテキスト)
   - [ログ（出力パネル「JP STL Viewer」）](#ログ出力パネルjp-stl-viewer)
+  - [描けているのに画面に出ない（背景だけに見える）](#描けているのに画面に出ない背景だけに見える)
 
 ---
 
@@ -92,6 +94,29 @@ Three.js の STLLoader と同じ解釈で読む。
 - 層の判定: GLB には KiCad の層名が入らないので、`glb.ts` が三角形ごとに層を推定して `GlbMesh.layers`（`list` は表示する層、`face` / `overlayFace` は三角形ごとの層の番号）に入れる。部品はノード名、ほかは材質と高さで推定する。銅は高さの固まりで分け、内層（KiCad 9 以降）まで別の層にする
 - 層の表示・非表示はインデックスの張り替えで行う（`main.ts` の `applyLayerVisibility`）。ジオメトリは作り直さず、見せる三角形の頂点番号だけの `Uint32Array` を本体と overlay に `setIndex` し、何も隠さないときは `setIndex(null)`。`toCreasedNormals` は三角形の順を保つので `face` の番号をそのまま使える。計測はインデックスに従うので見えている層にだけ当たる（`measure.ts` は変えていない）。隠した層は `Look.hiddenLayers`（層の key の一覧）でファイルごとに保存し、再読込で層の並びが変わっても key で引くので保たれる。STL / 3MF では「層」ボタンを出さず、インデックスも張らない
 - `.kicad_pcb` 用のカスタムエディタ `jpstlviewer.pcbPreview` は priority `option`。ダブルクリックはテキストのままで、右クリックの「JP STL Viewer: STL / 3MF / KiCad 基板をプレビューで開く」か「Open With…」→「JP STL Viewer（KiCad 基板）」で開く
+
+### STEP / IGES の読み方
+
+STEP / IGES は自前で解釈せず、occt-import-js 0.0.23（OpenCASCADE の WebAssembly 版。`package.json` で版を固定）で三角形に分けて、STL / 3MF と同じ `ParsedModel` に写す。色・層・計測・再読込は今の流れのまま動く。
+
+- 対象: `.step` `.stp` `.iges` `.igs`。判別は拡張子（`extension.ts` の `cadKindOf`）で、`init` に `cad: 'step' | 'iges' | null` を載せる。書き込み途中の判定は、STEP は末尾の `END-ISO-10303-21;`（`isCompleteStep`）、IGES は最後の空でない行の 73 桁目が `T`（`isCompleteIges`）
+- occt を拡張から渡す理由: webview から `fetch` すると CSP に `connect-src ${cspSource}` が要るので、そうしない。拡張が `media/occt/` の js（テキスト）と wasm（バイト列）を `loadOcct` で読み（一度読んだら覚える）、STEP / IGES のときだけ `init` に `occt: { js, wasm }` で載せる。STEP / IGES を開くたびに 7.6MB 級の wasm が webview に渡る。STL などでは載せない
+- 専用の Worker: STL / 3MF の `parseWorker` とは別に、STEP / IGES を開いたときだけ `main.ts` が blob から起こす。中身は「occt の js ＋ esbuild で束ねた `cadWorker.ts`（`esbuild.mjs` が `cad-worker-code` として文字列で埋め込む）」。wasm は `occtimportjs({ wasmBinary })` で渡す。occt の js（emscripten の embind）は呼び出しの関数を `new Function` で作るので、STEP / IGES のパネルだけ `buildHtml` が `script-src` に `'unsafe-eval'` を足す（blob の Worker も webview の CSP を引き継ぐため、Worker の中だけ緩めることはできない）。STL・glTF・基板のパネルは `'wasm-unsafe-eval'` までのまま。部品名は、OCCT が二重に UTF-8 にして書いた日本語（「ãã¼ã¹」のような化け方）を `cad.ts` の `fixDoubleUtf8` で戻す。wasm の初期化に時間がかかるので、Worker は再読込をまたいで使い回す。解析中に新しい読み込みが来たら Worker ごと止めて作り直す。起こせないときはメインスレッドでは読まずにエラーを出す
+- 写し方（`src/webview/cad.ts`。DOM を使わず、Worker と `Tools/CheckCad/check.mjs` で共有）
+  - 添字を展開して非インデックスにし、occt が返す法線を使う（B-rep の面の中は滑らか、稜線では折れる。`creaseAngle` は当てない）
+  - 色は B-rep の面の色 → メッシュの色 → 灰色の順で三角形ごとに決め、重複なしの `colors` と `faceColor` にする。色が 1 つも無いファイルは `colors: null`
+  - 部品は、子が 1 つの段は下へたどり、子が 2 つ以上ある段の子（glTF の `findParts` と同じきまり）。部品の下のメッシュすべてを、その部品の番号にして `layers` に入れる。部品が 1 つなら `layers: null`。部品が 256 以上の組立図のため、`GlbLayers.face` / `overlayFace` は `Uint8Array | Uint16Array`
+  - 三角形が 0 なら「表示できる面がありません」で止める。部品を外部の STEP ファイルで参照する組立図は occt-import-js が読まないので、この表示になる
+- 単位と向き: `linearUnit: 'millimeter'` で mm にそろえる。CAD は Z 上向きなので、STL と同じ向きの扱いで X 軸まわりに -90° 回して three の Y 上向きにする
+- 細かさ: 設定 `jpstlviewer.cadQuality`（`coarse` / `normal` / `fine`）を `readConfig` で送り、`occtParams` が `bounding_box_ratio` の `linearDeflection`（0.003 / 0.001 / 0.0003）と `angularDeflection`（0.8 / 0.5 / 0.25）にする。`main.ts` は `config` で細かさが変わったら、CAD のときだけ読み直す
+- LGPL-2.1 のために別ファイルで同梱している: `esbuild.mjs` が `occt-import-js.js`・`occt-import-js.wasm`・`license.occt-import-js.txt`・`license.occt.txt` を手を加えずに `media/occt/` へコピーする（`.gitignore` 対象で、ビルドのたびに作られる）。`webview.js` には混ぜず、minify もしない。利用者が差し替えられるようにするため。ライセンス文と出典は `ThirdPartyNotices.txt` から `media/occt/` を指す
+- `occt-import-js` を上げるとき
+  1. `package.json` の版を変えて `npm install`（固定のまま。範囲指定にしない）
+  2. `npm run compile` で `media/occt/` のコピーを作り直し、`dist/` の 4 ファイルの名前が変わっていないか確かめる（変わったら `esbuild.mjs` の `occtFiles` を直す）
+  3. `node Tools/CheckCad/check.mjs <STEP / IGES のファイル>` を `node_modules/occt-import-js/test/testfiles/` のサンプルなどで流し、三角形数・外接箱（mm）・色の数・部品の数を前の版と見比べる。インチのファイルが mm に直ること、組立図の色と部品が出ることも見る
+  4. 返り値の形（`success` / `root` / `meshes` / `brep_faces`）が変わっていれば `cad.ts` の型と `occtToParsed` を直す
+  5. `ThirdPartyNotices.txt` の版を更新し、ライセンス文（`license.*.txt`）に変更があれば内容も見直す
+  6. VSIX に `media/occt/` の 4 ファイルが入り、`node_modules/` が入らないことを `npx @vscode/vsce ls` で確かめる
 
 ### webview への STL の渡し方
 
