@@ -435,11 +435,14 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   const box = geom.boundingBox!;
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
-  // 床（Y=0）に接地させ、XZ は原点中心に
-  geom.translate(-center.x, -box.min.y, -center.z);
+  // 床（Y=0）に接地させ、XZ は原点中心に。
+  // 移動量は先に取っておく: translate は boundingBox を計算し直して box（同じオブジェクト）を書き換えるので、
+  // 後から box.min.y を読むと 0 になり、重ねる層が縦に動かない（裏に部品がある基板でレジストが部品の高さぶん浮く）
+  const shift = new THREE.Vector3(-center.x, -box.min.y, -center.z);
+  geom.translate(shift.x, shift.y, shift.z);
   geom.computeBoundingSphere();
-  // 重ねる層は本体の bbox で動かす（本体と同じ位置に重なるように）
-  overGeom?.translate(-center.x, -box.min.y, -center.z);
+  // 重ねる層は本体と同じ量だけ動かす（本体と同じ位置に重なるように）
+  overGeom?.translate(shift.x, shift.y, shift.z);
 
   clearGltf();
   model.visible = true;
