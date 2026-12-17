@@ -14,7 +14,15 @@ export interface Look {
   camLight: number;     // カメラに付けた弱い点光源の注視点での照度
   hiddenLayers?: string[]; // 隠した層の key（KiCad 基板。ファイルごと）
   maskOpacity: number;  // 重ねる層（KiCad 基板のレジスト）の不透明度。全ファイル共通
+  rotateMode: RotateMode; // マウスの回転の方式。全ファイル共通
 }
+
+/**
+ * マウスの回転の方式。
+ * turntable: 上方向を固定して回す（OrbitControls）。水平が傾かない。真上・真下を越えては回らない
+ * trackball: 画面の球を転がすように回す（TrackballControls）。どの向きにも回せるが、水平が傾く
+ */
+export type RotateMode = 'turntable' | 'trackball';
 
 /** ライトのスライダー（パネルの並び順） */
 export const LIGHTS: { key: 'keyLight' | 'fillLight' | 'envLight' | 'camLight'; label: string; title: string; max: number }[] = [
@@ -94,6 +102,7 @@ export const DEFAULT_LOOK: Look = {
   envLight: 0.3,
   camLight: 0.3,
   maskOpacity: 0.6,
+  rotateMode: 'turntable',
 };
 
 // プリセットを切り替えたときに前の材質の値（透過など）が残らないよう、毎回ここから戻す

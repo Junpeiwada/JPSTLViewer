@@ -2,12 +2,13 @@
 // リアルタイム PBR（環境光 IBL・ソフトシャドウ・GTAO・MSAA）で描く。
 import * as THREE from 'three';
 import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import { BACKGROUNDS, DEFAULT_LOOK, FILE_MATERIAL, LIGHTS, Look, MATERIALS, applyMaterial } from './looks';
+import { BACKGROUNDS, DEFAULT_LOOK, FILE_MATERIAL, LIGHTS, Look, MATERIALS, RotateMode, applyMaterial } from './looks';
 import parseWorkerCode from 'parse-worker-code';
 import type { GlbLayers } from './glb';
 import { disposeGltf, loadGltf, type GltfModel } from './gltf';
@@ -87,6 +88,7 @@ document.body.insertAdjacentHTML(
   <button id="colorBtn" title="色を選ぶ・コピーする">色 <span id="swatch"></span></button>
   <label>背景 <select id="background"></select></label>
   <button id="fit" title="全体が収まる視点に戻す（F）">全体表示</button>
+  <button id="rotateMode"></button>
   <button id="lightsBtn" title="ライトの強さを調整する">ライト</button>
   <button id="sectionBtn" title="軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）">断面</button>
   <button id="ghostBtn" title="git の前の版（HEAD）を半透明の赤、今の版を半透明の緑で重ねて、変わった所を見る。もう一度押すと消す" disabled>前の版</button>
@@ -149,6 +151,7 @@ const ui = {
   stlColorWrap: document.getElementById('stlColorWrap') as HTMLElement,
   background: document.getElementById('background') as HTMLSelectElement,
   fit: document.getElementById('fit') as HTMLButtonElement,
+  rotateMode: document.getElementById('rotateMode') as HTMLButtonElement,
   rebuild: document.getElementById('rebuild') as HTMLButtonElement,
   copyColor: document.getElementById('copyColor') as HTMLButtonElement,
   lightsBtn: document.getElementById('lightsBtn') as HTMLButtonElement,
@@ -376,12 +379,20 @@ renderer.localClippingEnabled = true; // 断面（材質の clippingPlanes）を
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 10000);
-// クォータニオンで回転を積むので、裏返しでも極で止まらずどの向きにも同じように回せる
-const controls = new TrackballControls(camera, canvas);
-controls.rotateSpeed = 3; // 画面の端から端までのドラッグでほぼ 1 周（OrbitControls と同じ手応え）
+// マウスの回転は 2 通り（look.rotateMode で切り替える）。両方を作っておき、使う方だけ enabled にする。
+// 注視点は同じ Vector3 を共有するので、切り替えても注視点は変わらない
+// 自由回転: クォータニオンで回転を積むので、裏返しでも極で止まらずどの向きにも同じように回せる（水平は傾く）
+const trackball = new TrackballControls(camera, canvas);
+trackball.rotateSpeed = 3; // 画面の端から端までのドラッグでほぼ 1 周（OrbitControls と同じ手応え）
 // 慣性は付けない。Trackball の慣性は止める公開 API が無く、全体表示の後も視点が流れてしまう
-controls.staticMoving = true;
-controls.keys = ['', '', '']; // A/S/D でドラッグの操作を切り替える機能は使わない（入力欄への入力でも反応するため）
+trackball.staticMoving = true;
+trackball.keys = ['', '', '']; // A/S/D でドラッグの操作を切り替える機能は使わない（入力欄への入力でも反応するため）
+// ターンテーブル: 上方向（ワールドの +Y）を固定して回す。水平が傾かない。camera.up は常に (0,1,0) に保つ
+// （OrbitControls は作った時点の camera.up を上方向として覚える。作る時点の camera.up は既定の (0,1,0)）
+const orbit = new OrbitControls(camera, canvas);
+orbit.target = trackball.target;
+orbit.enabled = false;
+let controls: TrackballControls | OrbitControls = trackball;
 
 // ---- 環境光：RoomEnvironment（スタジオ風の部屋）を PMREM に焼いて IBL にする ----
 // 焼いた結果は GPU 上にしか無いので、コンテキストを失ったら焼き直す
@@ -816,6 +827,64 @@ function layoutScene() {
   updateClipPlanes(); // content の位置（lift）が変わると、断面のワールド座標の平面も動く
 }
 
+/** ターンテーブルの上方向。camera.up はこの向きに保つ */
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+/** 真上・真下から見るときに倒す角度（rad）。OrbitControls が極で止める角度（1e-6）より大きく、目では分からない程度 */
+const POLE_TILT = 1e-3;
+
+/**
+ * ターンテーブルで置く向き。dir は注視点からカメラへの向き（長さ 1）、screenUp は画面の上にしたい向き。
+ * 真上・真下から見るときは上方向（+Y）が視線と平行で画面の上向きが決まらないので、
+ * screenUp の側に少しだけ視線を倒し、screenUp が画面の上に来るようにする
+ */
+function turntableDir(dir: THREE.Vector3, screenUp: THREE.Vector3): THREE.Vector3 {
+  if (Math.abs(dir.y) < Math.cos(POLE_TILT)) {
+    return dir.clone();
+  }
+  const h = new THREE.Vector3(screenUp.x, 0, screenUp.z);
+  if (h.lengthSq() < 1e-12) {
+    return dir.clone();
+  }
+  h.normalize();
+  // 上から見るなら screenUp の反対側に、下から見るなら screenUp の側にカメラをずらすと、視線が screenUp の側へ傾く
+  const s = Math.sign(dir.y);
+  return new THREE.Vector3(0, s * Math.cos(POLE_TILT), 0).addScaledVector(h, -s * Math.sin(POLE_TILT));
+}
+
+/** いまの見え方（見る向きと画面の上向き）をできるだけ保ったまま、上方向を +Y に戻す＝水平にする */
+function levelCamera() {
+  camera.updateMatrixWorld(true);
+  const screenUp = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()));
+  const offset = camera.position.clone().sub(controls.target);
+  const dist = offset.length();
+  if (dist > 0) {
+    camera.position.copy(controls.target).addScaledVector(turntableDir(offset.normalize(), screenUp), dist);
+  }
+  camera.up.copy(WORLD_UP);
+  camera.lookAt(controls.target);
+}
+
+/** 回転の方式を look.rotateMode に合わせる。ターンテーブルに変えたときは水平に戻す */
+function applyRotateMode() {
+  const mode: RotateMode = look.rotateMode === 'trackball' ? 'trackball' : 'turntable';
+  const next = mode === 'trackball' ? trackball : orbit;
+  ui.rotateMode.textContent = mode === 'trackball' ? '回転: 自由' : '回転: 水平';
+  ui.rotateMode.title = mode === 'trackball'
+    ? 'いまは自由回転（どの向きにも回せるが、水平が傾く）。押すと水平を保つ回転に切り替えて水平に戻す（R）'
+    : 'いまは水平を保つ回転（ターンテーブル。真上・真下を越えては回らない）。押すと自由回転に切り替える（R）';
+  if (next === controls) {
+    return;
+  }
+  controls.enabled = false;
+  next.enabled = true;
+  controls = next;
+  if (mode === 'turntable') {
+    levelCamera();
+  }
+  controls.update();
+  onCameraChange();
+}
+
 function fitView() {
   const target = new THREE.Vector3(0, content.position.y + modelTop * 0.45, 0);
   const dist = (radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2))) * 1.35;
@@ -844,6 +913,7 @@ function applyCamLight() {
 // ---- 見た目（材質・色・背景・ライト）----
 function applyLook() {
   applyLights();
+  applyRotateMode();
   const fileMaterial = look.material === FILE_MATERIAL && isGltf;
   const useStlColor = stlHasColors && look.useStlColor;
   applyMaterial(modelMat, look.material, look.color, useStlColor);
@@ -983,6 +1053,10 @@ ui.colorHex.addEventListener('blur', () => (ui.colorHex.value = look.color));
 ui.stlColor.addEventListener('change', () => setLook({ useStlColor: ui.stlColor.checked }));
 ui.background.addEventListener('change', () => setLook({ background: ui.background.value }));
 ui.fit.addEventListener('click', fitView);
+ui.rotateMode.addEventListener('click', toggleRotateMode);
+function toggleRotateMode() {
+  setLook({ rotateMode: look.rotateMode === 'trackball' ? 'turntable' : 'trackball' });
+}
 ui.rebuild.addEventListener('click', () => {
   // 描けているのに画面に出ないときは、タブを開き直すと直る。それと同じく webview ごと作り直してもらう
   saveViewNow(); // 作り直した側が state から視点と計測を戻す
@@ -1460,6 +1534,8 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'f' || e.key === 'F') {
     fitView();
+  } else if ((e.key === 'r' || e.key === 'R') && !mod && !e.altKey) {
+    toggleRotateMode();
   } else if (e.key === 'm' || e.key === 'M') {
     measure.setActive(!measure.active);
   } else if ((e.key === 'd' || e.key === 'D') && !mod && !e.altKey) {
@@ -1496,15 +1572,21 @@ canvas.addEventListener('pointerdown', (e) => {
   if (isTyping(document.activeElement)) {
     (document.activeElement as HTMLElement).blur();
   }
-  controls.noRotate = marks.drawing && !e.altKey && e.button === 0;
-  noRotatePointer = controls.noRotate ? e.pointerId : null;
-  dragWasDrawing = controls.noRotate;
+  const block = marks.drawing && !e.altKey && e.button === 0;
+  setRotateBlocked(block);
+  noRotatePointer = block ? e.pointerId : null;
+  dragWasDrawing = block;
 }, true);
+/** 回転を止める・戻す（両方の方式に同じく掛ける。切り替えの途中でも食い違わない）*/
+function setRotateBlocked(block: boolean) {
+  trackball.noRotate = block;
+  orbit.enableRotate = !block;
+}
 const restoreRotate = (e: PointerEvent) => {
   if (noRotatePointer !== null && e.pointerId !== noRotatePointer) {
     return;
   }
-  controls.noRotate = false;
+  setRotateBlocked(false);
   noRotatePointer = null;
 };
 window.addEventListener('pointerup', restoreRotate, true);
@@ -1610,7 +1692,8 @@ function onCameraChange() {
   requestRaster();
   scheduleViewSave();
 }
-controls.addEventListener('change', onCameraChange);
+trackball.addEventListener('change', onCameraChange);
+orbit.addEventListener('change', onCameraChange);
 
 /** 視点と計測を webview の state に覚える。ドラッグ中は毎フレーム呼ばれるので間引く */
 function scheduleViewSave() {
@@ -1641,13 +1724,15 @@ function saveViewNow() {
 }
 // ドラッグを離したらすぐ覚える（直後にタブを切り替えても最後の視点が残るように）。
 // 回転を止めて始めたドラッグ（描くモードの左ドラッグ）は視点が動いておらず、描き込みの保存は Marks の onChange が受け持つので飛ばす
-controls.addEventListener('end', () => {
+const onControlsEnd = () => {
   const skip = dragWasDrawing;
   dragWasDrawing = false;
   if (!skip) {
     saveViewNow();
   }
-});
+};
+trackball.addEventListener('end', onControlsEnd);
+orbit.addEventListener('end', onControlsEnd);
 
 /** 覚えておいた描き込み・全体への指示・帯の開閉に戻す。計測の線と違い、ファイルの長さが変わっていても捨てない */
 function restorePointing(s: Partial<ViewState> | undefined) {
@@ -1682,6 +1767,9 @@ function restoreView(s: Partial<ViewState> | undefined): boolean {
   camera.position.fromArray(s.camera);
   camera.up.fromArray(s.up);
   controls.target.fromArray(s.target);
+  if (controls === orbit) {
+    levelCamera(); // 自由回転で覚えた傾いた視点でも、ターンテーブルでは水平に直す
+  }
   controls.update();
   const sameFile = s.bytes === lastData?.byteLength;
   measure.setSegments(sameFile && Array.isArray(s.segments) ? s.segments : []);
@@ -1699,7 +1787,7 @@ function resize() {
   composer.setSize(w, h);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
-  controls.handleResize();
+  trackball.handleResize(); // OrbitControls は画面の大きさを毎回測るので要らない
   onCameraChange();
   keepDrawing();
 }
@@ -2305,9 +2393,15 @@ function applyCameraOp(op: CameraOp) {
     log(`camera の dist を丸めた: ${Number(dist.toPrecision(5))} → ${Number(clamped.toPrecision(5))}（外接球の半径 ${Number(radius.toPrecision(4))} の ${CAMERA_DIST_MIN_RATIO}〜${CAMERA_DIST_MAX_RATIO} 倍）`);
     dist = clamped;
   }
-  camera.position.copy(target).addScaledVector(wdir, dist);
-  camera.up.copy(wup);
   controls.target.copy(target);
+  if (controls === orbit) {
+    // ターンテーブルでは上方向は +Y のまま。up の向きは、真上・真下から見るときの画面の上向きにだけ効かせる
+    camera.position.copy(target).addScaledVector(turntableDir(wdir, wup), dist);
+    camera.up.copy(WORLD_UP);
+  } else {
+    camera.position.copy(target).addScaledVector(wdir, dist);
+    camera.up.copy(wup);
+  }
   controls.update();
   onCameraChange(); // 霧・カメラの光・視点の保存（fitView・restoreView と同じ）
   keepDrawing();    // 動かした後の絵が落ち着くのを撮影が待つ
