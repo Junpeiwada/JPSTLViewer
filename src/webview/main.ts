@@ -1299,7 +1299,7 @@ async function showGhost(data: Uint8Array, ref: string): Promise<boolean> {
   let gltf: GltfModel | null = null;
   try {
     if (isGltf) {
-      gltf = await loadGltf(data, undefined);
+      gltf = await loadGltf(data, undefined, renderer);
       if (seq !== ghostSeq) {
         disposeGltf(gltf);
         return false;
@@ -2113,7 +2113,7 @@ async function tryLoad(data: Uint8Array, fit: boolean): Promise<'done' | 'failed
       if (id !== parseSeq) {
         return 'superseded';
       }
-      const g = await loadGltf(data, lastResources);
+      const g = await loadGltf(data, lastResources, renderer);
       if (id !== parseSeq) {
         disposeGltf(g);
         return 'superseded';

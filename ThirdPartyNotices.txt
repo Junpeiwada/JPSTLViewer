@@ -1,4 +1,4 @@
-JP STL Viewer には次のサードパーティのソフトウェアが含まれています（three.js は media/webview.js に、occt-import-js は media/occt/ に別ファイルで同梱）。
+JP STL Viewer には次のサードパーティのソフトウェアが含まれています（three.js は media/webview.js に、occt-import-js は media/occt/ に、Draco と Basis Universal は media/decoders/ に別ファイルで同梱）。
 This extension bundles the following third-party software.
 
 ================================================================
@@ -53,3 +53,25 @@ GNU Lesser General Public License, version 2.1 の全文は media/occt/license.o
 例外の本文は OCCT のソースの OCCT_LGPL_EXCEPTION.txt と https://dev.opencascade.org/resources/licensing にあります。
 対応するソース: https://git.dev.opencascade.org/repos/occt.git のコミット d2abb6d844231cb8f29be6894440874a4700e4a5
 （occt-import-js 0.0.23 がサブモジュールとして参照している版）
+
+================================================================
+Draco (https://github.com/google/draco) — Apache-2.0
+================================================================
+
+Copyright 2017 The Draco Authors.
+
+Draco 圧縮の glTF を読むために使っています。three.js に含まれる glTF 用のデコーダ
+(examples/jsm/libs/draco/gltf/) を改変せず、media/decoders/draco_wasm_wrapper.js と
+media/decoders/draco_decoder.wasm に同梱しています。
+Apache License, Version 2.0 の全文は media/LICENSE-Apache-2.0.txt にあります。
+
+================================================================
+Basis Universal (https://github.com/BinomialLLC/basis_universal) — Apache-2.0
+================================================================
+
+Copyright (C) 2019-2021 Binomial LLC. All Rights Reserved.
+
+KTX2（Basis）テクスチャの glTF を読むために使っています。three.js に含まれるトランスコーダ
+(examples/jsm/libs/basis/) を改変せず、media/decoders/basis_transcoder.js と
+media/decoders/basis_transcoder.wasm に同梱しています。
+Apache License, Version 2.0 の全文は media/LICENSE-Apache-2.0.txt にあります。

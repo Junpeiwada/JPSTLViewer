@@ -1367,6 +1367,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join('');
     const script = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'webview.js'));
     const style = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'webview.css'));
+    const decoders = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'decoders'));
     const csp = [
       "default-src 'none'",
       `img-src ${webview.cspSource} blob: data:`,
@@ -1378,8 +1379,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'${allowEval ? " 'unsafe-eval'" : ''}`,
       // 解析の Worker は webview.js に埋め込んだ JS を blob から起動する
       'worker-src blob:',
-      // glTF の埋め込みバッファ・テクスチャは GLTFLoader が blob: / data: から fetch で読む
-      'connect-src blob: data:',
+      // glTF の埋め込みバッファ・テクスチャは GLTFLoader が blob: / data: から fetch で読む。
+      // Draco / KTX2 のデコーダ（media/decoders/）は DRACOLoader / KTX2Loader が webview の URI から fetch で読む
+      `connect-src ${webview.cspSource} blob: data:`,
     ].join('; ');
     return `<!DOCTYPE html>
 <html lang="ja">
@@ -1391,7 +1393,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 </head>
 <body>
 <!-- 画面の部品は webview.js 側で組み立てる（HTML と JS の版ずれで壊れないように） -->
-<script nonce="${nonce}" src="${script}"></script>
+<script nonce="${nonce}" src="${script}" data-decoders="${decoders}/"></script>
 </body>
 </html>`;
   }

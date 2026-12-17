@@ -5,3 +5,4 @@ out/
 __pycache__/
 media/webview.js
 media/occt/
+media/decoders/

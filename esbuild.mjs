@@ -56,6 +56,21 @@ for (const f of occtFiles) {
   }
 }
 
+/**
+ * glTF の Draco 圧縮と KTX2（Basis）テクスチャのデコーダを、three から media/decoders/ にそのまま置く。
+ * webview の DRACOLoader / KTX2Loader が最初に要ったときだけ fetch で読む（webview.js に埋め込むと、使わないパネルまで重くなる）
+ */
+const decoderFiles = [
+  ['node_modules/three/examples/jsm/libs/draco/gltf', 'draco_wasm_wrapper.js'],
+  ['node_modules/three/examples/jsm/libs/draco/gltf', 'draco_decoder.wasm'],
+  ['node_modules/three/examples/jsm/libs/basis', 'basis_transcoder.js'],
+  ['node_modules/three/examples/jsm/libs/basis', 'basis_transcoder.wasm'],
+];
+fs.mkdirSync('media/decoders', { recursive: true });
+for (const [dir, f] of decoderFiles) {
+  fs.copyFileSync(path.join(dir, f), path.join('media/decoders', f));
+}
+
 const options = {
   entryPoints: ['src/webview/main.ts'],
   bundle: true,
@@ -66,6 +81,10 @@ const options = {
   outfile: 'media/webview.js',
   logLevel: 'info',
   plugins: [parseWorkerPlugin, cadWorkerPlugin],
+  // three の DRACOLoader / KTX2Loader は読み込んだ時点で new URL('../libs/…', import.meta.url) を作る。
+  // IIFE では import.meta が空になり、その new URL が例外を出して webview.js 全体が止まる（3D が何も出ない）。
+  // デコーダの場所は setDecoderPath / setTranscoderPath で別に渡すので、ここは例外を出さない URL なら何でもよい
+  define: { 'import.meta.url': 'document.baseURI' },
 };
 
 if (watch) {

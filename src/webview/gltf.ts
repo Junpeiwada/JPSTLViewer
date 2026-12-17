@@ -3,9 +3,12 @@
 // - 単位: glTF の仕様どおりメートル・Y 上向きとみなし、×1000 で mm にする（three も Y 上向きなので回さない）
 // - 部品: シーンの根のノード（1 つだけを包むノードは下へたどる）を部品とし、表示・非表示を切り替えられるようにする
 // - 描画の回数を減らすため、部品ごとに同じ材質のメッシュを 1 つにまとめる（組立図はメッシュが数千個になる）
-// - Draco・KTX2 などのデコーダが要る圧縮は対象外。アニメーション・ライト・カメラは使わない（静止した姿で見せる）
+// - 圧縮は meshopt（webview.js に同梱）・Draco・KTX2（Basis）に対応。Draco / KTX2 のデコーダは media/decoders/ から fetch で読む
+// - アニメーション・ライト・カメラは使わない（静止した姿で見せる）
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
+import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -14,6 +17,22 @@ const MM_PER_M = 1000;
 // meshopt の展開器は読み込んだ時点で WebAssembly を用意し始める。CSP で止められても（古い HTML など）
 // 捕まえ損ねたエラーとして画面に出さない。meshopt 圧縮のファイルを開いたときだけ読み込みの失敗として出る
 MeshoptDecoder.ready.catch(() => {});
+
+// Draco / KTX2 のデコーダのフォルダ（末尾は /）。拡張が webview.js の script タグに data-decoders で付ける。
+// document.currentScript は webview.js を実行している間しか取れないので、読み込んだ時点で覚えておく
+const DECODERS = (document.currentScript as HTMLScriptElement | null)?.dataset.decoders ?? '';
+
+// どちらも作るだけでは何も読まない。圧縮されたファイルを開いて初めてデコーダを fetch し、Worker を起こす。
+// デコーダの読み込みと Worker は使い回したいので、一度作ったら捨てない
+let dracoLoader: DRACOLoader | undefined;
+let ktx2Loader: KTX2Loader | undefined;
+
+function decoders(renderer: THREE.WebGLRenderer) {
+  dracoLoader ??= new DRACOLoader().setDecoderPath(DECODERS);
+  // KTX2 は GPU が扱える圧縮形式（ASTC・BC・ETC など）へ変換するので、renderer で対応を調べる
+  ktx2Loader ??= new KTX2Loader().setTranscoderPath(DECODERS).detectSupport(renderer);
+  return { draco: dracoLoader, ktx2: ktx2Loader };
+}
 
 export interface GltfPart {
   key: string;   // 隠した部品を覚えるときの名前（同じ名前があれば #2, #3 … を付ける）
@@ -32,7 +51,11 @@ export interface GltfModel {
 /**
  * GLB / .gltf を読む。resources は .gltf（まれに .glb）が参照する外部ファイルで、キーは JSON に書かれた uri のまま
  */
-export async function loadGltf(data: Uint8Array, resources: Record<string, Uint8Array> | undefined): Promise<GltfModel> {
+export async function loadGltf(
+  data: Uint8Array,
+  resources: Record<string, Uint8Array> | undefined,
+  renderer: THREE.WebGLRenderer,
+): Promise<GltfModel> {
   const urls = new Map<string, string>();
   for (const [uri, bytes] of Object.entries(resources ?? {})) {
     urls.set(uri, URL.createObjectURL(new Blob([bytes as BlobPart])));
@@ -40,7 +63,8 @@ export async function loadGltf(data: Uint8Array, resources: Record<string, Uint8
   const manager = new THREE.LoadingManager();
   // GLTFLoader は uri をそのまま（path は空）読みに行くので、拡張から届いた中身の blob に差し替える
   manager.setURLModifier((url) => urls.get(url) ?? urls.get(safeDecode(url)) ?? url);
-  const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder);
+  const { draco, ktx2 } = decoders(renderer);
+  const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).setDRACOLoader(draco).setKTX2Loader(ktx2);
   const buffer = (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength
     ? data.buffer
     : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) as ArrayBuffer;
@@ -172,9 +196,9 @@ function safeDecode(s: string): string {
 /** GLTFLoader の英語のエラーを、分かる範囲で言い換える */
 function explain(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
-  if (/DRACOLoader/.test(msg)) return 'Draco 圧縮の glTF には対応していません（圧縮しないで書き出してください）';
+  if (/draco_|basis_transcoder/.test(msg)) return `Draco / KTX2 のデコーダ（media/decoders）を読めません: ${msg}`;
   if (/WebAssembly|wasm/i.test(msg)) return `meshopt 圧縮の展開に失敗しました: ${msg}`;
-  if (/KTX2Loader/.test(msg)) return 'KTX2（Basis）テクスチャの glTF には対応していません';
+  if (/KTX2Loader/.test(msg)) return `KTX2（Basis）テクスチャを展開できません: ${msg}`;
   if (/Failed to load buffer/.test(msg)) return `参照しているバッファ（.bin）を読めません: ${msg}`;
   if (/Unexpected token|JSON/.test(msg)) return `glTF の JSON が壊れています: ${msg}`;
   if (/asset\.version|Unsupported asset/.test(msg)) return `対応していない glTF の版です（glTF 2.0 だけ読めます）: ${msg}`;
