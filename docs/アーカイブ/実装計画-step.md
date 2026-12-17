@@ -16,7 +16,7 @@ CAD の受け渡し形式の STEP（.step / .stp）と IGES（.iges / .igs）を
 
 - **対象**: STEP / IGES のプレビュー（形・ファイルの色・部品ごとの表示切り替え）、曲面の細かさの設定、自動再読込
 - **やらないこと**: B-rep のまま扱う計測（円の直径・面どうしの距離など。計測は三角形の頂点で行う）、稜線（エッジ）を線で描くこと、BREP（.brep）形式、PMI（寸法・公差の注記）の表示、`.kicad_pcb` と glTF の流れの変更
-- **関連**: [相談資料](../../_temp/consult/step_scope/consult.md)（git 管理外）、[実装計画-glb](../実装計画-glb.md)（別台帳。main.ts を共有するが、glb は 0.6.0 で実装済み）、テスト用のサンプルは `node_modules/occt-import-js/test/testfiles/`（STEP）と `sample/`（IGES。git 管理外）
+- **関連**: [相談資料](../../_temp/consult/step_scope/consult.md)（git 管理外）、[実装計画-glb](実装計画-glb.md)（別台帳。main.ts を共有するが、glb は 0.6.0 で実装済み）、テスト用のサンプルは `node_modules/occt-import-js/test/testfiles/`（STEP）と `sample/`（IGES。git 管理外）
 
 **図**:
 

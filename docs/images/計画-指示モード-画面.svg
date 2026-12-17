@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" font-family="sans-serif">
+  <rect width="100%" height="100%" fill="#FFFFFF"/>
+  <text x="24" y="36" font-size="18" font-weight="bold" fill="#202124">指示モードの画面</text>
+
+  <!-- ウィンドウ -->
+  <rect x="24" y="56" width="680" height="472" rx="8" fill="#F1F3F4" stroke="#80868B" stroke-width="2"/>
+  <!-- 既存のツールバー -->
+  <rect x="40" y="72" width="648" height="32" rx="6" fill="#FFFFFF" stroke="#C4C7C5"/>
+  <text x="56" y="93" font-size="12" fill="#5F6368">assembly.glb　219.6 × 55.6 × 16.1 mm　材質 ▾　色　ライト　部品　計測</text>
+  <rect x="616" y="76" width="64" height="24" rx="5" fill="#3B6FD8"/>
+  <text x="648" y="93" font-size="12" fill="#FFFFFF" text-anchor="middle">指示</text>
+
+  <!-- 指示の道具の帯 -->
+  <rect x="40" y="112" width="648" height="32" rx="6" fill="#E8F0FE" stroke="#3B6FD8"/>
+  <rect x="48" y="116" width="56" height="24" rx="5" fill="#D93025"/>
+  <text x="76" y="133" font-size="12" fill="#FFFFFF" text-anchor="middle">ペン</text>
+  <text x="124" y="133" font-size="12" fill="#202124">文字　ピン　矢印　面・穴</text>
+  <circle cx="292" cy="128" r="7" fill="#D93025" stroke="#202124"/>
+  <circle cx="314" cy="128" r="7" fill="#3B6FD8"/>
+  <circle cx="336" cy="128" r="7" fill="#1E8E3E"/>
+  <text x="360" y="133" font-size="12" fill="#202124">消しゴム　取り消し　すべて消す</text>
+  <rect x="568" y="116" width="112" height="24" rx="5" fill="#1E8E3E"/>
+  <text x="624" y="133" font-size="12" fill="#FFFFFF" text-anchor="middle">Claude に送る</text>
+
+  <!-- 3D の表示 -->
+  <rect x="40" y="152" width="648" height="360" rx="6" fill="#FAFAF8" stroke="#D93025" stroke-width="3"/>
+  <rect x="48" y="160" width="312" height="24" rx="5" fill="#D93025"/>
+  <text x="58" y="177" font-size="12" fill="#FFFFFF">描くモード（Esc で戻る・Option＋ドラッグで回転）</text>
+  <polygon points="168,288 368,240 520,296 320,352" fill="#E3E3E0" stroke="#8A8A86"/>
+  <polygon points="168,288 320,352 320,456 168,392" fill="#CFCFCB" stroke="#8A8A86"/>
+  <polygon points="320,352 520,296 520,400 320,456" fill="#D9D9D5" stroke="#8A8A86"/>
+  <ellipse cx="340" cy="290" rx="24" ry="10" fill="#9A9A96" stroke="#6A6A66"/>
+
+  <!-- ユーザーのペン -->
+  <path d="M 276,428 C 280,404 340,402 358,424 C 372,446 358,480 320,484 C 288,486 270,456 276,428 Z" fill="none" stroke="#D93025" stroke-width="3" stroke-linecap="round"/>
+  <path d="M 400,470 C 388,474 372,470 362,460" fill="none" stroke="#D93025" stroke-width="3" stroke-linecap="round"/>
+  <text x="408" y="478" font-size="14" fill="#D93025">ここを丸く</text>
+  <!-- ユーザーのピン A -->
+  <line x1="340" y1="290" x2="340" y2="212" stroke="#D93025" stroke-width="2"/>
+  <circle cx="340" cy="200" r="12" fill="#D93025"/>
+  <text x="340" y="205" font-size="14" font-weight="bold" fill="#FFFFFF" text-anchor="middle">A</text>
+
+  <!-- Claude の印 1 -->
+  <circle cx="470" cy="340" r="16" fill="none" stroke="#7B3FE4" stroke-width="3" stroke-dasharray="5 3"/>
+  <rect x="496" y="318" width="160" height="40" rx="6" fill="#F3EBFF" stroke="#7B3FE4"/>
+  <text x="506" y="335" font-size="12" font-weight="bold" fill="#5B21B6">◆1 Claude</text>
+  <text x="506" y="351" font-size="12" fill="#202124">基板と 0.3 mm 当たる</text>
+
+  <!-- 右の一覧 -->
+  <rect x="720" y="56" width="216" height="472" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="736" y="84" font-size="14" fill="#202124">印の一覧</text>
+  <rect x="736" y="96" width="184" height="56" rx="6" fill="#FFFFFF" stroke="#C4C7C5"/>
+  <text x="746" y="116" font-size="12" font-weight="bold" fill="#D93025">A ピン（上箱）</text>
+  <text x="746" y="138" font-size="12" fill="#202124">Ø6.4 に広げる</text>
+  <rect x="736" y="160" width="184" height="56" rx="6" fill="#FFFFFF" stroke="#C4C7C5"/>
+  <text x="746" y="180" font-size="12" font-weight="bold" fill="#D93025">ペン 2 本・文字 1 つ</text>
+  <text x="746" y="202" font-size="12" fill="#5F6368">（メモは任意）</text>
+  <rect x="736" y="224" width="184" height="56" rx="6" fill="#F3EBFF" stroke="#7B3FE4"/>
+  <text x="746" y="244" font-size="12" font-weight="bold" fill="#5B21B6">◆1 Claude の印</text>
+  <text x="746" y="266" font-size="12" fill="#202124">基板と 0.3 mm 当たる</text>
+  <text x="736" y="312" font-size="12" fill="#5F6368">全体への指示</text>
+  <rect x="736" y="320" width="184" height="96" rx="6" fill="#FFFFFF" stroke="#C4C7C5"/>
+  <text x="746" y="342" font-size="12" fill="#202124">A を広げたぶん</text>
+  <text x="746" y="360" font-size="12" fill="#202124">底板も追従させる</text>
+  <text x="736" y="448" font-size="12" fill="#5F6368">送ると _temp/pointing/latest/</text>
+  <text x="736" y="466" font-size="12" fill="#5F6368">に note.md と view.png</text>
+
+  <!-- 注記 -->
+  <text x="24" y="552" font-size="12" fill="#5F6368">右上の「指示」で道具の帯と一覧が出る。ペンを選ぶ（または D）と描くモードになり、枠が赤くなる。Esc で見るモードに戻り、描いたものは残る。</text>
+  <text x="24" y="576" font-size="12" fill="#5F6368">赤・青・緑＝ユーザーが描いたもの（実線・文字ラベル A, B…）。紫の破線＝Claude が出した印（番号 ◆1, ◆2…）。色と線の種類で見分ける。</text>
+</svg>

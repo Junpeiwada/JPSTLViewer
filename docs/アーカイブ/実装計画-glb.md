@@ -4,6 +4,7 @@
 
 | 日付 | 変更者 | 変更内容 |
 | --- | --- | --- |
+| 2026-12-17 | Junpei Wada | 0.6.0（`e4f8ee5`）で計画と別の形で実装・公開済みと確かめ、進捗と「実装との差」を実態に合わせてアーカイブへ移した。 |
 | 2026-11-20 | Junpei Wada | 初版作成。一般の GLB の表示・計測と再読込・材質・圧縮・文書の 5 フェーズに分けた。 |
 
 ## 概要
@@ -12,7 +13,17 @@
 
 - **対象**: `.glb` のプレビュー（テクスチャ・PBR 材質・材質の拡張）、材質プリセットでの質感の上書き、材質ごとの色の置き換え、計測、自動再読込、meshopt / Draco / KTX2 の圧縮
 - **やらないこと**: `.gltf`（ファイルが分かれた形式）。アニメーションの再生（初期の姿勢で止めて表示）。テクスチャの中の色の置き換え。`.kicad_pcb` の流れの変更
-- **関連**: [相談資料](../_temp/consult/glb_full/consult.md)（git 管理外）、[実装計画-kicad_pcb](アーカイブ/実装計画-kicad_pcb.md)、テスト用のサンプルは `sample/`（git 管理外。出典は `sample/LICENSES.md`）
+- **関連**: [相談資料](../../_temp/consult/glb_full/consult.md)（git 管理外）、[実装計画-kicad_pcb](実装計画-kicad_pcb.md)、テスト用のサンプルは `sample/`（git 管理外。出典は `sample/LICENSES.md`）
+
+### 実装との差（2026-12-17 に記録）
+
+この計画を書いた直後の 0.6.0（コミット `e4f8ee5`）で、下の「決めたこと」「約束」とは別の形で実装した。本文は当初の計画のまま残す。今の仕様は README の「glTF（.glb / .gltf）について」を見る。
+
+- 登録: 別のエディタ（`jpstlviewer.glbPreview`・`option`）は作らず、`jpstlviewer.preview`（`default`）に `*.glb` と `*.gltf` を足した。`.gltf` と、それが参照する `.bin`・画像も対象にした（`src/gltfResources.ts`）
+- 判別: `isKicadGlb` は作らず、`.glb` / `.gltf` は拡張子で GLTFLoader に回す。層パネルは `.kicad_pcb` を開いたときだけ
+- 色: 材質ごとの色の置き換えはせず、「ファイルの色を使う」で元の色・テクスチャを残すか 1 色で塗るかを選ぶ。`applyPresetToFile` は作らず `main.ts` の `applyGltfMaterials` にした
+- 部品: 計画に無かった「部品」パネル（シーンの根のノードごとの表示切り替え）を足した
+- 圧縮: meshopt だけ対応した。デコーダの同梱が要る Draco / KTX2 は対象外にし、分かる文言のエラーで止める
 
 ### 決めたこと
 
@@ -37,15 +48,15 @@
 
 ## 進捗
 
-**現在**: フェーズ1（次の一手: P1-1 GLB をエディタに登録する）
+**現在**: 0.6.0 で計画と別の形で実装・公開済みなので、この計画は閉じた（残り: P2-3 の確認と P5-2 の文書。Draco / KTX2 は取りやめ）
 
 | フェーズ | 状態 | 完了 | 備考 |
 | --- | --- | --- | --- |
-| 1. 圧縮なしの GLB を表示 | ⬜ 未着手 | 0/4 | — |
-| 2. 計測・再読込・GPU 復帰 | ⬜ 未着手 | 0/3 | — |
-| 3. 材質プリセットと色パネル | ⬜ 未着手 | 0/3 | — |
-| 4. 圧縮への対応 | ⬜ 未着手 | 0/3 | — |
-| 5. 文書 | ⬜ 未着手 | 0/2 | — |
+| 1. 圧縮なしの GLB を表示 | ✅ 完了 | 3/3 | 既定のエディタに登録し、`.gltf` も対象にした（P1-4 は取りやめ） |
+| 2. 計測・再読込・GPU 復帰 | 🔄 進行中 | 2/3 | P2-3 は確かめた記録が無い |
+| 3. 材質プリセットと色パネル | ✅ 完了 | 3/3 | 色は置き換えではなく「ファイルの色を使う」の切り替えにした |
+| 4. 圧縮への対応 | ✅ 完了 | 2/2 | meshopt だけ対応し、Draco / KTX2 は対象外にした（P4-1 は取りやめ） |
+| 5. 文書 | 🔄 進行中 | 1/2 | P5-2（開発メモの glTF の節と ThirdPartyNotices）が残り |
 
 > 状態: ⬜ 未着手 / 🔄 進行中 / ✅ 完了 / ⏸️ 保留。タスクは `- [ ]` / `- [x]`。
 > フェーズ内の全タスクが `- [x]` になったら ✅ にする。備考は1行まで（詳細は各フェーズ本文へ）。
@@ -66,10 +77,10 @@
 
 ### タスク
 
-- [ ] **P1-1**: `.glb` をエディタに登録する。`jpstlviewer.glbPreview`（priority `option`）を足し、同じ provider で開く。右クリックの「プレビューで開く」と `jpstlviewer.open` の対象にも `.glb` を足す。`isCompleteFile` に GLB（ヘッダの全長 = ファイル長）の判定を足す。`.vscodeignore` に `sample/**` を足す（触る: `package.json`, `src/extension.ts`, `.vscodeignore`／依存: なし）
-- [ ] **P1-2**: `src/webview/gltf.ts` を作る。`isKicadGlb`・`loadGltf`（`GLTFLoader.parseAsync`、ルートを `scale = 1000`、全メッシュに影を設定、法線の無いメッシュは計算、三角形数を数える、材質を集める）・`disposeGltf`（触る: `src/webview/gltf.ts`／依存: なし）
-- [ ] **P1-3**: `main.ts` に GLB の表示の流れを足す。`tryLoad` で一般の GLB なら `loadGltf` に回し（`parseSeq` で追い越しを捨てる）、`model` を隠して `gltfRoot` を出す。配置・全体表示・ライト・床・AO の半径を「今出している物」の外接箱で計算するよう `loadModel` / `layoutScene` / `fitView` を分ける。寸法・三角形数を出す。材質・色・層のボタンは GLB ではまだ隠す（触る: `src/webview/main.ts`／依存: P1-2）
-- [ ] **P1-4**: 開発用の確認スクリプトを作る。Node で `sample/*.glb` を `isKicadGlb` に通し、KiCad の GLB と一般の GLB を見分けられることを確かめる（触る: `Tools/CheckGlb/check.mjs`／依存: P1-2）
+- [x] **P1-1**: `.glb` をエディタに登録する。`jpstlviewer.glbPreview`（priority `option`）を足し、同じ provider で開く。右クリックの「プレビューで開く」と `jpstlviewer.open` の対象にも `.glb` を足す。`isCompleteFile` に GLB（ヘッダの全長 = ファイル長）の判定を足す。`.vscodeignore` に `sample/**` を足す（触る: `package.json`, `src/extension.ts`, `.vscodeignore`／依存: なし）（方針変更: 別のエディタにせず `jpstlviewer.preview` の `default` に `*.glb` / `*.gltf` を足した。書き込み完了の判定は `src/gltfResources.ts` の `isCompleteGltf`。`.vscodeignore` の `sample/**` は抜けていたので 2026-12-17 に足した）
+- [x] **P1-2**: `src/webview/gltf.ts` を作る。`isKicadGlb`・`loadGltf`（`GLTFLoader.parseAsync`、ルートを `scale = 1000`、全メッシュに影を設定、法線の無いメッシュは計算、三角形数を数える、材質を集める）・`disposeGltf`（触る: `src/webview/gltf.ts`／依存: なし）（方針変更: `isKicadGlb` は作らず、`loadGltf` は `.gltf` の外部ファイルを受け取り、根のノードを部品にして返す）
+- [x] **P1-3**: `main.ts` に GLB の表示の流れを足す。`tryLoad` で一般の GLB なら `loadGltf` に回し（`parseSeq` で追い越しを捨てる）、`model` を隠して `gltfRoot` を出す。配置・全体表示・ライト・床・AO の半径を「今出している物」の外接箱で計算するよう `loadModel` / `layoutScene` / `fitView` を分ける。寸法・三角形数を出す。材質・色・層のボタンは GLB ではまだ隠す（触る: `src/webview/main.ts`／依存: P1-2）
+- [ ] **P1-4**: 開発用の確認スクリプトを作る。Node で `sample/*.glb` を `isKicadGlb` に通し、KiCad の GLB と一般の GLB を見分けられることを確かめる（触る: `Tools/CheckGlb/check.mjs`／依存: P1-2）（取りやめ: KiCad の GLB を見分けないことにしたので要らない）
 
 ### 完了確認
 
@@ -94,9 +105,9 @@ node -e "const p=require('./package.json');console.log(p.contributes.customEdito
 
 ### タスク
 
-- [ ] **P2-1**: 計測を `THREE.Object3D` に広げる。子孫まで含めてレイを当て、頂点への吸着は当たったメッシュのジオメトリとワールド行列で行う（触る: `src/webview/measure.ts`, `src/webview/main.ts`／依存: P1-3）
-- [ ] **P2-2**: 再読込で前の GLB を `disposeGltf` で捨てる。STL ↔ GLB の切り替えでも片方が残らないようにする（触る: `src/webview/main.ts`／依存: P1-3）
-- [ ] **P2-3**: GPU のコンテキストを失って戻ったとき、テクスチャも含めて描き直されることを確かめ、要るなら `needsUpdate` を立てる（触る: `src/webview/main.ts`／依存: P1-3）
+- [x] **P2-1**: 計測を `THREE.Object3D` に広げる。子孫まで含めてレイを当て、頂点への吸着は当たったメッシュのジオメトリとワールド行列で行う（触る: `src/webview/measure.ts`, `src/webview/main.ts`／依存: P1-3）
+- [x] **P2-2**: 再読込で前の GLB を `disposeGltf` で捨てる。STL ↔ GLB の切り替えでも片方が残らないようにする（触る: `src/webview/main.ts`／依存: P1-3）
+- [ ] **P2-3**: GPU のコンテキストを失って戻ったとき、テクスチャも含めて描き直されることを確かめ、要るなら `needsUpdate` を立てる（触る: `src/webview/main.ts`／依存: P1-3）（確かめた記録が無い。復帰の処理そのものは 0.4.1 からある）
 
 ### 完了確認
 
@@ -117,9 +128,9 @@ npm run compile
 
 ### タスク
 
-- [ ] **P3-1**: `looks.ts` に `file` の材質と `applyPresetToFile` を足す。`MATERIALS` には入れず、一覧の先頭に GLB のときだけ出す（触る: `src/webview/looks.ts`／依存: なし）
-- [ ] **P3-2**: `main.ts` で、GLB の各メッシュに元の材質から作った `MeshPhysicalMaterial` を当て、`applyLook` でプリセットと色を反映する。材質の一覧の先頭の「ファイルの材質」を GLB のときだけ出す。STL / 3MF で `file` が来たら `pla_matte` にする。色パネルの行を「材質の色（表面積の多い順）」で作り、`look.colorMap` で置き換える。「色をコピー」も同じ一覧を使う（触る: `src/webview/main.ts`／依存: P1-3, P3-1）
-- [ ] **P3-3**: 拡張側で、見た目を覚えていない `.glb` を開くときの材質を `file` にする（ほかの形式から引き継いだプリセットで始めない）（触る: `src/extension.ts`／依存: P1-1）
+- [x] **P3-1**: `looks.ts` に `file` の材質と `applyPresetToFile` を足す。`MATERIALS` には入れず、一覧の先頭に GLB のときだけ出す（触る: `src/webview/looks.ts`／依存: なし）（方針変更: `FILE_MATERIAL` だけ足し、`applyPresetToFile` は作らず `main.ts` の `applyGltfMaterials` にした）
+- [x] **P3-2**: `main.ts` で、GLB の各メッシュに元の材質から作った `MeshPhysicalMaterial` を当て、`applyLook` でプリセットと色を反映する。材質の一覧の先頭の「ファイルの材質」を GLB のときだけ出す。STL / 3MF で `file` が来たら `pla_matte` にする。色パネルの行を「材質の色（表面積の多い順）」で作り、`look.colorMap` で置き換える。「色をコピー」も同じ一覧を使う（触る: `src/webview/main.ts`／依存: P1-3, P3-1）（方針変更: 材質ごとの色の行は作らず、「ファイルの色を使う」で元の色・テクスチャを残すか 1 色で塗るかを選ぶ）
+- [x] **P3-3**: 拡張側で、見た目を覚えていない `.glb` を開くときの材質を `file` にする（ほかの形式から引き継いだプリセットで始めない）（触る: `src/extension.ts`／依存: P1-1）
 
 ### 完了確認
 
@@ -140,9 +151,9 @@ npm run compile
 
 ### タスク
 
-- [ ] **P4-1**: ビルドで Draco（`draco_wasm_wrapper.js`, `draco_decoder.wasm`）と KTX2（`basis_transcoder.js`, `basis_transcoder.wasm`）を `node_modules/three/examples/jsm/libs/` から `media/decoders/` にコピーする。`.gitignore` に `media/decoders/` を足す（触る: `esbuild.mjs`, `.gitignore`／依存: なし）
-- [ ] **P4-2**: CSP に `script-src 'wasm-unsafe-eval'` と `connect-src ${webview.cspSource}` を足し、`init` でデコーダの場所（`media/decoders/` の webview URI）を渡す（触る: `src/extension.ts`／依存: P1-1, P4-1）
-- [ ] **P4-3**: `loadGltf` に `MeshoptDecoder`・`DRACOLoader`・`KTX2Loader`（`detectSupport(renderer)`）を付ける。デコーダは最初に要ったときだけ作って使い回す。三者以外の `extensionsRequired` は「〇〇には対応していません」で止める（触る: `src/webview/gltf.ts`, `src/webview/main.ts`／依存: P1-2, P4-2）
+- [ ] **P4-1**: ビルドで Draco（`draco_wasm_wrapper.js`, `draco_decoder.wasm`）と KTX2（`basis_transcoder.js`, `basis_transcoder.wasm`）を `node_modules/three/examples/jsm/libs/` から `media/decoders/` にコピーする。`.gitignore` に `media/decoders/` を足す（触る: `esbuild.mjs`, `.gitignore`／依存: なし）（取りやめ: Draco / KTX2 を対象外にしたので、デコーダは同梱しない）
+- [x] **P4-2**: CSP に `script-src 'wasm-unsafe-eval'` と `connect-src ${webview.cspSource}` を足し、`init` でデコーダの場所（`media/decoders/` の webview URI）を渡す（触る: `src/extension.ts`／依存: P1-1, P4-1）（方針変更: CSP は `'wasm-unsafe-eval'` と `connect-src blob: data:` にし、デコーダの場所は渡さない）
+- [x] **P4-3**: `loadGltf` に `MeshoptDecoder`・`DRACOLoader`・`KTX2Loader`（`detectSupport(renderer)`）を付ける。デコーダは最初に要ったときだけ作って使い回す。三者以外の `extensionsRequired` は「〇〇には対応していません」で止める（触る: `src/webview/gltf.ts`, `src/webview/main.ts`／依存: P1-2, P4-2）（方針変更: 付けたのは `MeshoptDecoder` だけ。Draco / KTX2 は「対応していません」の文言で止める）
 
 ### 完了確認
 
@@ -164,8 +175,8 @@ npx @vscode/vsce ls | grep -E "decoders|sample"
 
 ### タスク
 
-- [ ] **P5-1**: README に「GLB について」の節を足す（開き方は Open With、対応する拡張と圧縮、`.gltf` とアニメは対象外、材質と色パネルの扱い）。`package.json` の `description` / `keywords` / コマンド名に GLB を足す（触る: `README.md`, `package.json`／依存: P3-2, P4-3）
-- [ ] **P5-2**: `docs/development.md` に GLB の読み方（KiCad との見分け、メインスレッドで読む理由、単位、デコーダと CSP）を書き、GLTFLoader を使わないとしていた古い記述を直す。`ThirdPartyNotices.txt` に Draco・Basis Universal（Apache-2.0）と meshoptimizer（MIT）を足す（触る: `docs/development.md`, `ThirdPartyNotices.txt`／依存: P4-3）
+- [x] **P5-1**: README に「GLB について」の節を足す（開き方は Open With、対応する拡張と圧縮、`.gltf` とアニメは対象外、材質と色パネルの扱い）。`package.json` の `description` / `keywords` / コマンド名に GLB を足す（触る: `README.md`, `package.json`／依存: P3-2, P4-3）（方針変更: 節の名前は「glTF（.glb / .gltf）について」で、中身は実装との差のとおり）
+- [ ] **P5-2**: `docs/development.md` に GLB の読み方（KiCad との見分け、メインスレッドで読む理由、単位、デコーダと CSP）を書き、GLTFLoader を使わないとしていた古い記述を直す。`ThirdPartyNotices.txt` に Draco・Basis Universal（Apache-2.0）と meshoptimizer（MIT）を足す（触る: `docs/development.md`, `ThirdPartyNotices.txt`／依存: P4-3）（残り: 開発メモに glTF の節が無く、`ThirdPartyNotices.txt` に meshoptimizer が無い。Draco・Basis Universal は同梱しないので要らない）
 
 ### 完了確認
 
@@ -179,7 +190,7 @@ grep -c "GLB" README.md
 
 ## 全体の完了基準
 
-- [ ] `sample/` の 9 つの GLB がすべて表示・計測でき、`.kicad_pcb` の流れが変わっていない
+- [ ] `sample/` の 9 つの GLB がすべて表示・計測でき、`.kicad_pcb` の流れが変わっていない（Draco・KTX2 の 2 つは対象外にしたので、対象は 7 つ）
 - [ ] `npm run compile` と `npm run package` がエラーなしで終わり、VSIX に `sample/` が入っていない
 
 ## 注意点

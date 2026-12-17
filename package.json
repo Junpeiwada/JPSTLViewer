@@ -35,6 +35,9 @@
     "pbr"
   ],
   "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "contributes": {
     "customEditors": [
       {
@@ -169,6 +172,11 @@
           "default": "",
           "scope": "machine",
           "description": "kicad-cli（Windows は kicad-cli.exe）の絶対パス。ワークスペースの設定では変えられない。空なら PATH と KiCad の標準のインストール先から探す"
+        },
+        "jpstlviewer.pointingDir": {
+          "type": "string",
+          "default": "_temp/pointing",
+          "description": "Claude とビューアが指示をやり取りするフォルダ（inbox / outbox を置く）。ファイルが属するワークスペースフォルダからの相対パス。新しく作るときは中に .gitignore（*）を置く"
         },
         "jpstlviewer.periodicRedraw": {
           "type": "boolean",

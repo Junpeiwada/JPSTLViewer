@@ -1,10 +1,10 @@
 // 長さの計測。モデル上を 2 回クリックした間の距離を、定規の目盛り付きの線で画面に重ねて描く。
 // 目盛りは画面上の 2D（SVG）で描くので、どの角度・どの大きさで見ても同じ太さで読める。
 import * as THREE from 'three';
+import { Picker, type Pick } from './pick';
 
 // ===== 見た目の定数 ===================================================
 const CLICK_PX = 4;          // 押してから離すまでにこれ以上動いたらドラッグ（回転・パン）とみなす
-const SNAP_PX = 10;          // クリック位置から画面上でこの距離以内の頂点に吸着する
 const MIN_TICK_PX = 5;       // 細かい目盛りの間隔がこれより詰まるなら、1 桁粗い目盛りにする
 const TICK_STEPS = [1, 10, 100, 1000, 10000]; // 細かい目盛りの間隔の候補（mm）
 const TICK_LEN = { minor: 5, mid: 8, major: 12 }; // 目盛りの長さ（px）。5 目盛りごとに中、10 目盛りごとに長く
@@ -14,11 +14,6 @@ const END_CAP = 7;           // 端点の両側に出す止め線の長さ（px�
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-interface Pick {
-  point: THREE.Vector3; // モデル（root）のローカル座標（mm）
-  snapped: boolean;     // 頂点に吸着したか
-}
-
 export class Measure {
   active = false;
   private segments: [THREE.Vector3, THREE.Vector3][] = []; // 確定した計測（モデルのローカル座標）
@@ -27,7 +22,7 @@ export class Measure {
   private pointer: { x: number; y: number; alt: boolean } | null = null;
   private pointerMoved = false;
   private down: { x: number; y: number } | null = null;
-  private readonly raycaster = new THREE.Raycaster();
+  private readonly picker: Picker;
   private readonly svg: SVGSVGElement;
 
   constructor(
@@ -36,9 +31,10 @@ export class Measure {
     // モデル全体を入れたグループ。座標はこのローカル（mm）で持つ。STL は 1 つのメッシュ、glTF は部品ごとのメッシュが入る
     private readonly model: THREE.Object3D,
     // 当てない物（半透明の重ねる層など）を除く
-    private readonly pickable: (o: THREE.Object3D) => boolean,
+    pickable: (o: THREE.Object3D) => boolean,
     private readonly onChange: () => void,
   ) {
+    this.picker = new Picker(canvas, camera, model, pickable);
     this.svg = document.createElementNS(SVG_NS, 'svg');
     this.svg.id = 'measure';
     canvas.after(this.svg);
@@ -63,6 +59,11 @@ export class Measure {
       this.pointer = null;
       this.pointerMoved = true;
     });
+  }
+
+  /** 断面の平面（ワールド座標）。切り落とした側には当てない（自分の Picker に渡すだけ。空の配列で解除） */
+  setClip(planes: THREE.Plane[]) {
+    this.picker.setClip(planes);
   }
 
   get hasSegments(): boolean {
@@ -139,47 +140,7 @@ export class Measure {
 
   /** 画面上の点の下にあるモデル上の点。当たった三角形の頂点が近ければそこへ吸着する（Alt で吸着しない）*/
   private pick(x: number, y: number, noSnap: boolean): Pick | null {
-    const rect = this.canvas.getBoundingClientRect();
-    const ndc = new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1);
-    this.raycaster.setFromCamera(ndc, this.camera);
-    // Raycaster は visible を見ないので、隠した部品（親が非表示のものも）はここで除く
-    const hit = this.raycaster.intersectObject(this.model, true).find((h) => h.face && this.shown(h.object));
-    if (!hit || !hit.face) {
-      return null;
-    }
-    const local = this.model.worldToLocal(hit.point.clone());
-    if (noSnap) {
-      return { point: local, snapped: false };
-    }
-    const obj = hit.object as THREE.Mesh;
-    const pos = obj.geometry.attributes.position;
-    let best: THREE.Vector3 | null = null;
-    let bestPx = SNAP_PX;
-    for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
-      // 当たったメッシュのローカル → ワールド → モデルのローカル
-      const v = this.model.worldToLocal(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(obj.matrixWorld));
-      const s = this.toScreen(v);
-      if (s) {
-        const px = Math.hypot(s.x - (x - rect.left), s.y - (y - rect.top));
-        if (px < bestPx) {
-          bestPx = px;
-          best = v;
-        }
-      }
-    }
-    return best ? { point: best, snapped: true } : { point: local, snapped: false };
-  }
-
-  /** 表示されていて、当ててよい物か（自分と親がすべて visible） */
-  private shown(o: THREE.Object3D): boolean {
-    if (!this.pickable(o)) {
-      return false;
-    }
-    for (let p: THREE.Object3D | null = o; p; p = p.parent) {
-      if (!p.visible) return false;
-      if (p === this.model) return true;
-    }
-    return true;
+    return this.picker.pick(x, y, noSnap);
   }
 
   /** モデルのローカル座標を canvas 上の px に。カメラの後ろなら null */

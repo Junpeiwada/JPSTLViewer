@@ -2,6 +2,20 @@ import * as vscode from 'vscode';
 import { exportGlb, findKicadCli, openInKicad as launchKicad, KicadCli, KicadMissing } from './kicad';
 import { GlbCache } from './glbCache';
 import { externalUris, isCompleteGltf, uriToRelativePath } from './gltfResources';
+import {
+  ClaudeMark,
+  GhostResult,
+  PointCommand,
+  PointingChannel,
+  PointOp,
+  PointOutcome,
+  isGltfPath,
+  limitClaudeMarks,
+  readPreviousVersion,
+  realPathOf,
+  restoreClaudeMarks,
+} from './pointing';
+import { sanitizeCamera, sanitizeMarks, sanitizeMemo, sanitizeParts, sanitizeSection } from './pointNote';
 
 const VIEW_TYPE = 'jpstlviewer.preview';
 const PCB_VIEW_TYPE = 'jpstlviewer.pcbPreview';
@@ -23,6 +37,17 @@ const RETRY_INTERVAL_MS = 400;
 const RETRY_COUNT = 5;
 // GPU の描画が戻らないときの webview の作り直しは、この間隔に 1 回まで（失い続ける環境で作り直しを繰り返さない）
 const REINIT_MIN_INTERVAL_MS = 10000;
+// 指示モード: 命令を受けてから結果を返すまでの上限（超えたら ok:false を返す。送る側 send.mjs は 30 秒待つので先に返る）
+const POINT_TIMEOUT_MS = 20000;
+// 裏から戻ったパネルが「作り直された webview の ready」を送ってこないとき（破棄されずに戻った）に、生きているとみなすまでの待ち
+const POINT_READY_GRACE_MS = 4000;
+// 宛先のパネルを開いた直後、resolveCustomEditor が台帳に載せるまでの確認間隔
+const POINT_POLL_MS = 100;
+// Claude の印をファイルごとに覚える場所（workspaceState）。上限（件数・ファイル数・全体の大きさ）は pointing.ts の limitClaudeMarks
+const CLAUDE_MARKS_KEY = 'jpstlviewer.claudeMarks';
+// 前の版（git show）を取るとき、命令の期限までに残しておく時間（結果を書いて返すぶん）と、取得に使う時間の上限
+const GHOST_RESERVE_MS = 2000;
+const GHOST_MAX_MS = 15000;
 
 /**
  * 見た目の設定。背景は全ファイル共通、材質・色・STL の色を使うか・STL の色の置き換え・基板の隠した層はファイルごとに覚える。
@@ -39,10 +64,61 @@ interface Look {
 
 type FileLook = Pick<Look, 'material' | 'color' | 'useStlColor' | 'colorMap' | 'hiddenLayers'>;
 
+/** 指示モードの宛先の台帳の 1 件（パネル 1 枚ぶん） */
+interface PanelEntry {
+  uri: vscode.Uri;
+  // uri の実体のパス（登録するとき 1 回だけ解く。ローカルのファイルでなければ空）
+  real: string;
+  // Claude の印の正本のキー（実体の uri）
+  marksKey: string;
+  panel: vscode.WebviewPanel;
+  // ログの「ファイル名#パネル番号」。結果の panel に返す
+  tag: string;
+  // 最後に触った（表に出た・active になった）時刻。同じファイルのパネルが複数あるとき、表に出ているものの中で最新を選ぶ
+  lastTouched: number;
+  // webview が ready を送り、init を返してあるか（point を送ってよいか）。裏に回る・reinit で false に戻る
+  alive: boolean;
+  // 裏に回る前は alive だったか（破棄されずに戻った webview を見分けるため）
+  wasAlive: boolean;
+  // 今の webview から ready が届いているか。裏に回る・reinit で false に戻る（届いていれば alive の決め打ちはしない）
+  readySeen: boolean;
+  // 「破棄されずに戻った」とみなすまでの待ちのタイマー（待ち手が何人いても 1 つ）
+  graceTimer: ReturnType<typeof setTimeout> | undefined;
+  disposed: boolean;
+  // webview の load / reload の解析が終わったか（loaded メッセージが届いたら true。load / reload を送るとき false に戻す）
+  loaded: boolean;
+  // 最後に webview へ送った load / reload のバイト数。届いた loaded の bytes と照合し、前の読み込みの loaded で新しい読み込みを済んだと見なさない
+  sentBytes: number | undefined;
+  // 再読込の予約中（デバウンス待ち）か、読み込みの送信が進行中の数
+  reloadPending: boolean;
+  sending: number;
+  // 最後に webview へ送ったファイルの更新時刻（ms）と大きさ。ファイルが変わったのに再読込がまだのときを見つける
+  sent: { mtime: number; size: number } | undefined;
+  // 再読込を起こす（デバウンスつきの予約）
+  requestReload: () => void;
+  // loaded・再読込の状態が変わったときに呼ぶ待ち手
+  stateWaiters: (() => void)[];
+  // alive になる（true）か、閉じる・時間切れ（false）のときに呼ぶ待ち手
+  waiters: ((ok: boolean) => void)[];
+  // 送った point の結果待ち（命令の id → 結果）
+  pending: Map<string, (outcome: PointOutcome) => void>;
+}
+
+/** webview から来た png を Uint8Array にそろえる（ArrayBuffer・番号つきの素のオブジェクトで来ることがある） */
+function toBytes(v: unknown): Uint8Array | undefined {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (v && typeof v === 'object') return Uint8Array.from(Object.values(v as Record<string, number>));
+  return undefined;
+}
+
 export function activate(context: vscode.ExtensionContext) {
   // 出力パネルの「JP STL Viewer」。3D が白くなる・消えるといった、後から再現しにくい不具合を追うためのログ
   const log = vscode.window.createOutputChannel('JP STL Viewer', { log: true });
   const provider = new StlPreviewProvider(context, log);
+  const pointing = new PointingChannel(log, (folder, command, fileUri) => provider.handleCommand(folder, command, fileUri));
+  provider.bindPointing(pointing);
+  pointing.watch();
   context.subscriptions.push(
     log,
     // retainContextWhenHidden は使わない。裏のタブまで WebGL コンテキストと GPU メモリを持ち続けると、
@@ -62,6 +138,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
     }),
     vscode.commands.registerCommand('jpstlviewer.probe', () => provider.probeVisible()),
+    // 指示モードの通り道。Claude が inbox に書いた命令を見張り、宛先のパネルへ届ける。使わなければ何も起きない（フォルダも作らない）
+    pointing,
     vscode.commands.registerCommand('jpstlviewer.open', (uri?: vscode.Uri) => {
       const target = uri ?? vscode.window.activeTextEditor?.document.uri;
       if (!target) {
@@ -89,7 +167,7 @@ function isPcbUri(uri: vscode.Uri): boolean {
 
 /** .glb / .gltf は three の GLTFLoader で読む（.kicad_pcb の書き出しの GLB は従来の読み方のまま） */
 function isGltfUri(uri: vscode.Uri): boolean {
-  return /\.(glb|gltf)$/i.test(uri.path);
+  return isGltfPath(uri.path);
 }
 
 /** STEP / IGES は webview の occt-import-js（WASM）で読む。拡張子で種類を決める */
@@ -200,6 +278,13 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
   private panelCount = 0;
   // 開いているパネル（コマンド「描画の状態をログに出す」で、表に出ているものに確認を頼むため）
   private readonly panels = new Set<vscode.WebviewPanel>();
+  // 指示モードの宛先の台帳（開いているパネル 1 枚ごとの記録）
+  private readonly entries = new Set<PanelEntry>();
+  // Claude の印の正本（ファイルの実体の uri ごと）。webview が作り直されるたびに送り直す。
+  // 挿入順＝最近使った順。workspaceState にも書き、拡張の再起動のあとも残す（constructor で読み戻す）
+  private readonly claudeMarks = new Map<string, ClaudeMark[]>();
+  // 「Claude に送る」の書き出し先（activate が bindPointing で渡す）
+  private pointing: PointingChannel | undefined;
   // 見つかった kicad-cli。書き出しのたびに探さないための控え。
   // 見つからなかった結果は控えない（KiCad をあとから入れても、開き直さずに拾えるように）
   private kicadCli: KicadCli | undefined;
@@ -299,6 +384,281 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     private readonly log: vscode.LogOutputChannel,
   ) {
     this.glbCache = new GlbCache(vscode.Uri.joinPath(context.globalStorageUri, 'glb').fsPath);
+    this.loadClaudeMarks();
+  }
+
+  bindPointing(channel: PointingChannel) {
+    this.pointing = channel;
+  }
+
+  private marksKey(uri: vscode.Uri): string {
+    return vscode.Uri.file(realPathOf(uri.fsPath)).toString();
+  }
+
+  /** workspaceState に覚えておいた Claude の印を読み戻す（印は 1 つずつ検査し、壊れたものは捨てる。上限も掛ける） */
+  private loadClaudeMarks() {
+    for (const [key, marks] of restoreClaudeMarks(this.context.workspaceState.get<unknown>(CLAUDE_MARKS_KEY))) {
+      this.claudeMarks.set(key, marks);
+    }
+  }
+
+  /** 1 ファイルぶんの Claude の印を入れ替える。最近使った順に並べ直し、件数・ファイル数・全体の大きさの上限を超えた古いものを捨て、workspaceState に書く */
+  private storeClaudeMarks(key: string, marks: ClaudeMark[]) {
+    this.claudeMarks.delete(key);
+    if (marks.length > 0) {
+      this.claudeMarks.set(key, marks);
+    }
+    limitClaudeMarks(this.claudeMarks);
+    void this.context.workspaceState.update(CLAUDE_MARKS_KEY, Object.fromEntries(this.claudeMarks));
+  }
+
+  /**
+   * marks の op と face の op を Claude の印の一覧に畳み込む（marks の replace の既定は置き換え。false なら追記）。
+   * face の op は { kind: 'face', at, normal?, text? } の印として今ある印に足す（replace: false の marks と同じ）
+   */
+  private foldMarks(key: string, ops: PointOp[]) {
+    for (const op of ops) {
+      if (op.op === 'marks') {
+        const set = Array.isArray(op.set) ? op.set : [];
+        this.storeClaudeMarks(key, op.replace === false ? [...(this.claudeMarks.get(key) ?? []), ...set] : [...set]);
+      } else if (op.op === 'face') {
+        const mark: ClaudeMark = {
+          kind: 'face',
+          at: op.at,
+          ...(op.normal ? { normal: op.normal } : {}),
+          ...(op.text !== undefined ? { text: op.text } : {}),
+        };
+        this.storeClaudeMarks(key, [...(this.claudeMarks.get(key) ?? []), mark]);
+      }
+    }
+  }
+
+  /** ref の版のファイルを取る（git show）。失敗は理由つきで返し、ログに残す。budgetMs は使える時間（省くと既定の上限） */
+  private async readGhost(uri: vscode.Uri, ref: string, tagForLog: string, budgetMs?: number): Promise<GhostResult> {
+    if (uri.scheme !== 'file') {
+      return { ok: false, error: 'ローカルのファイルだけ前の版を取れます' };
+    }
+    const result = await readPreviousVersion(realPathOf(uri.fsPath), ref, budgetMs);
+    this.log.info(`[${tagForLog}] 指示: 前の版 ${JSON.stringify(ref)}: ${result.ok ? `${result.data.byteLength} バイト` : `失敗（${result.error}）`}`);
+    return result;
+  }
+
+  /** 実体のパスが同じファイルを表示しているパネル（綴りの大文字小文字・シンボリックリンクの違いは実体で吸収する） */
+  private findEntries(real: string): PanelEntry[] {
+    return [...this.entries].filter((e) => !e.disposed && e.real !== '' && e.real === real);
+  }
+
+  /** パネルを「生きている（point を受けられる）」に切り替え、待っている全員を起こす */
+  private setAlive(e: PanelEntry) {
+    clearTimeout(e.graceTimer);
+    e.graceTimer = undefined;
+    e.alive = true;
+    e.wasAlive = false;
+    for (const w of e.waiters.splice(0)) w(true);
+  }
+
+  /** 待っている命令をその場で理由つきの ok:false にする（20 秒待たせない） */
+  private failPending(e: PanelEntry, reason: string) {
+    for (const [id, resolvePending] of [...e.pending]) {
+      e.pending.delete(id);
+      resolvePending({ ok: false, error: reason, panel: e.tag });
+    }
+  }
+
+  /** loaded・再読込の状態が変わったことを待ち手に知らせる */
+  private wakeState(e: PanelEntry) {
+    for (const w of e.stateWaiters.splice(0)) w();
+  }
+
+  /** 時間切れの理由。閉じられた・読み込みが終わっていない場合は、それを理由にする */
+  private timeoutError(e: PanelEntry, fallback: string): string {
+    if (e.disposed) return 'ビューアが閉じられました';
+    if (!e.loaded) return `読み込みが終わりませんでした（${POINT_TIMEOUT_MS / 1000} 秒）。もう一度送ってください`;
+    return fallback;
+  }
+
+  /** パネルが point を受けられる（ready 済み）ようになるのを待つ。deadline（ms の時刻）までに間に合わなければ false */
+  private waitAlive(e: PanelEntry, deadline: number): Promise<boolean> {
+    if (e.alive) return Promise.resolve(true);
+    const remain = deadline - Date.now();
+    if (e.disposed || remain <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        const i = e.waiters.indexOf(finish);
+        if (i >= 0) e.waiters.splice(i, 1);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), remain);
+      e.waiters.push(finish);
+      // 裏に回ったあと破棄されずに戻った webview は ready を送り直さない。ready が来ていないまましばらく待ったら生きているとみなす
+      // （ready が来ているなら、その処理が終わって alive にするのを待つ）。タイマーは待ち手が何人いても 1 つで、alive にすると全員を起こす
+      if (e.wasAlive && !e.readySeen && !e.graceTimer) {
+        e.graceTimer = setTimeout(() => {
+          e.graceTimer = undefined;
+          if (e.panel.visible && !e.alive && !e.readySeen) this.setAlive(e);
+        }, POINT_READY_GRACE_MS);
+      }
+    });
+  }
+
+  /** 読み込みが終わり、再読込の予約も進行も無い状態になるのを待つ。deadline までに間に合わなければ false */
+  private async waitLoaded(e: PanelEntry, deadline: number): Promise<boolean> {
+    while (!(e.loaded && !e.reloadPending && e.sending === 0)) {
+      const remain = deadline - Date.now();
+      if (e.disposed || remain <= 0) return false;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, remain);
+        e.stateWaiters.push(done);
+      });
+    }
+    return true;
+  }
+
+  /** ファイルの更新時刻・大きさが最後に webview へ送ったときと違えば、再読込を起こす（まだ予約も進行も無いとき） */
+  private async refreshIfStale(e: PanelEntry) {
+    if (e.uri.scheme !== 'file' || !e.sent || e.reloadPending || e.sending > 0) return;
+    try {
+      const st = await vscode.workspace.fs.stat(e.uri);
+      if ((st.mtime !== e.sent.mtime || st.size !== e.sent.size) && !e.reloadPending && e.sending === 0) {
+        this.log.info(`[${e.tag}] 指示: ファイルが送った後に変わっているので再読込を起こす`);
+        e.requestReload();
+      }
+    } catch (err) {
+      this.log.warn(`[${e.tag}] 指示: ファイルの更新を確かめられなかった: ${err}`);
+    }
+  }
+
+  /**
+   * 検査を通った命令を宛先のパネルへ届けて結果を返す（PointingChannel の handler）。
+   * 宛先: file の実体を表示しているパネル。無ければ開く。複数なら表に出ているものの中で最後に触ったもの。
+   * 裏のパネルは、印だけの命令なら表に出さず覚えるだけ（deferred）、それ以外は reveal して撮る
+   */
+  async handleCommand(_folder: vscode.WorkspaceFolder, command: PointCommand, fileUri: vscode.Uri): Promise<PointOutcome> {
+    const deadline = Date.now() + POINT_TIMEOUT_MS;
+    const real = fileUri.fsPath;
+    const key = this.marksKey(fileUri);
+    const marksOnly = command.ops.every((o) => o.op === 'marks');
+    // 先に印の正本へ畳み込む（webview が後から作り直されても ready で送り直せる）。
+    // 開けない・パネルが現れないで失敗したときは、畳み込む前の値に戻す
+    const before = this.claudeMarks.get(key);
+    const rollback = () => {
+      if (command.ops.some((o) => o.op === 'marks' || o.op === 'face')) this.storeClaudeMarks(key, before ? [...before] : []);
+    };
+    this.foldMarks(key, command.ops);
+
+    let candidates = this.findEntries(real);
+    if (candidates.length === 0) {
+      this.log.info(`指示: ${command.file} は開いていないので開く`);
+      try {
+        await vscode.commands.executeCommand('vscode.openWith', fileUri, isPcbUri(fileUri) ? PCB_VIEW_TYPE : VIEW_TYPE, {
+          preview: false,
+          preserveFocus: true,
+        });
+      } catch (err) {
+        rollback();
+        return { ok: false, error: `ビューアで開けませんでした: ${err}` };
+      }
+      // resolveCustomEditor が台帳に載せるのを待つ
+      while (candidates.length === 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, POINT_POLL_MS));
+        candidates = this.findEntries(real);
+      }
+      if (candidates.length === 0) {
+        rollback();
+        return { ok: false, error: 'ビューアを開いたが、パネルが現れませんでした（時間切れ）' };
+      }
+    }
+    // 表に出ているものを優先し、その中で最後に触ったもの
+    const entry = [...candidates].sort((a, b) => Number(b.panel.visible) - Number(a.panel.visible) || b.lastTouched - a.lastTouched)[0];
+
+    if (marksOnly) {
+      // 印だけの命令は webview の返事を待たない（正本へは畳み込み済み）。裏なら表に出たとき描くので deferred
+      if (!entry.panel.visible) {
+        this.log.info(`[${entry.tag}] 指示: 裏のタブなので印だけ覚える（表に出たとき描く）`);
+        return { ok: true, deferred: true, panel: entry.tag };
+      }
+      if (!(await this.waitAlive(entry, deadline))) {
+        return { ok: false, error: this.timeoutAliveError(entry), panel: entry.tag };
+      }
+      // id が空の point は印の同期だけで、webview は返事をしない
+      entry.panel.webview
+        .postMessage({ type: 'point', id: '', ops: [], claudeMarks: this.claudeMarks.get(key) ?? [] })
+        .then(
+          (ok) => ok || this.log.warn(`[${entry.tag}] 指示: 印の同期が届かず`),
+          (e) => this.log.error(`[${entry.tag}] 指示: 印の同期の送信で例外: ${e}`),
+        );
+      return { ok: true, panel: entry.tag };
+    }
+    if (!entry.panel.visible) {
+      this.log.info(`[${entry.tag}] 指示: 裏のタブを表に出す（reveal）`);
+      entry.panel.reveal(entry.panel.viewColumn, true);
+    }
+    if (!(await this.waitAlive(entry, deadline))) {
+      return { ok: false, error: this.timeoutAliveError(entry), panel: entry.tag };
+    }
+    // 書き出してすぐ撮っても古い形を撮らない: ファイルが送った後に変わっていれば再読込を起こし、再読込が済むまで待つ
+    await this.refreshIfStale(entry);
+    if (!(await this.waitLoaded(entry, deadline))) {
+      return { ok: false, error: this.timeoutError(entry, `ビューアの読み込みが終わりませんでした（${POINT_TIMEOUT_MS / 1000} 秒）`), panel: entry.tag };
+    }
+
+    // ghost の op（ref が文字列）があれば、前の版を取って point に添える。ref が null（解除）のときは添えない
+    let ghost: { ref: string; ok: boolean; data?: Uint8Array; error?: string } | undefined;
+    const ghostOp = [...command.ops].reverse().find((o): o is Extract<PointOp, { op: 'ghost' }> => o.op === 'ghost' && typeof o.ref === 'string');
+    if (ghostOp && typeof ghostOp.ref === 'string') {
+      // 命令の残り時間（期限 − いま − 予備）と上限の小さい方で取る。足りなければ理由が返る
+      const r = await this.readGhost(entry.uri, ghostOp.ref, entry.tag, Math.min(GHOST_MAX_MS, deadline - Date.now() - GHOST_RESERVE_MS));
+      ghost = r.ok ? { ref: ghostOp.ref, ok: true, data: r.data } : { ref: ghostOp.ref, ok: false, error: r.error };
+    }
+
+    return new Promise<PointOutcome>((resolve) => {
+      const timer = setTimeout(() => {
+        entry.pending.delete(command.id);
+        this.log.warn(`[${entry.tag}] 指示: ${command.id} は結果が返らず時間切れ`);
+        resolve({
+          ok: false,
+          error: this.timeoutError(entry, `ビューアから結果が返りませんでした（時間切れ ${POINT_TIMEOUT_MS / 1000} 秒）`),
+          panel: entry.tag,
+        });
+      }, Math.max(0, deadline - Date.now()));
+      entry.pending.set(command.id, (outcome) => {
+        clearTimeout(timer);
+        resolve(outcome);
+      });
+      // 届かなかったときは、この命令だけをその場で失敗にする
+      const undelivered = (reason: string) => {
+        const r = entry.pending.get(command.id);
+        if (r) {
+          entry.pending.delete(command.id);
+          r({ ok: false, error: reason, panel: entry.tag });
+        }
+      };
+      entry.panel.webview
+        // deadline は拡張の時間切れの時刻。webview は期限を過ぎた命令を実行せず捨てる
+        .postMessage({ type: 'point', id: command.id, ops: command.ops, claudeMarks: this.claudeMarks.get(key) ?? [], deadline, ...(ghost ? { ghost } : {}) })
+        .then(
+          (ok) => {
+            if (!ok) {
+              this.log.warn(`[${entry.tag}] 指示: point が届かず`);
+              undelivered('ビューアに命令を届けられませんでした');
+            }
+          },
+          (e) => {
+            this.log.error(`[${entry.tag}] 指示: point の送信で例外: ${e}`);
+            undelivered(`ビューアに命令を届けられませんでした（${e}）`);
+          },
+        );
+    });
+  }
+
+  /** 準備（ready）が間に合わなかったときの理由。閉じられていればそう書く */
+  private timeoutAliveError(e: PanelEntry): string {
+    return e.disposed ? 'ビューアが閉じられました' : `ビューアの準備が間に合いませんでした（${POINT_TIMEOUT_MS / 1000} 秒）`;
   }
 
   openCustomDocument(uri: vscode.Uri): vscode.CustomDocument {
@@ -339,6 +699,31 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const log = (message: string) => this.log.info(`[${tag}] ${message}`);
     log(`開いた: ${uri.fsPath}`);
     this.panels.add(panel);
+    // 指示モードの台帳に載せる（閉じたら外す）
+    const entry: PanelEntry = {
+      uri,
+      real: uri.scheme === 'file' ? realPathOf(uri.fsPath) : '',
+      marksKey: this.marksKey(uri),
+      panel,
+      tag,
+      lastTouched: Date.now(),
+      alive: false,
+      wasAlive: false,
+      readySeen: false,
+      graceTimer: undefined,
+      disposed: false,
+      loaded: false,
+      sentBytes: undefined,
+      reloadPending: false,
+      sending: 0,
+      sent: undefined,
+      requestReload: () => {},
+      stateWaiters: [],
+      waiters: [],
+      pending: new Map(),
+    };
+    this.entries.add(entry);
+    const markAlive = () => this.setAlive(entry);
 
     // .kicad_pcb は kicad-cli で GLB に書き出して送る。書き出しは 10 秒ほどかかることがある
     const sendPcb = async (kind: 'load' | 'reload') => {
@@ -359,6 +744,14 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
         }
       };
       try {
+        // 書き出しの前のファイルの更新時刻・大きさ（送ったあとにファイルが変わったかを見分けるため）
+        let stamp: { mtime: number; size: number } | undefined;
+        try {
+          const st = await vscode.workspace.fs.stat(uri);
+          stamp = { mtime: st.mtime, size: st.size };
+        } catch {
+          // 取れなければ記録しない（変わったかの確認ができないだけ）
+        }
         const cli = await this.findCli();
         if (stale()) {
           log(`${kind} を中断（KiCad を探している間に替わった）`);
@@ -380,6 +773,10 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           }
           // 種類は送る直前に決める（最初の load の送信待ちの間に始まった reload も、届いた後なら reload にする）
           const sendKind = loadedWebview === target ? 'reload' : 'load';
+          const prevLoaded = entry.loaded;
+          const prevBytes = entry.sentBytes;
+          entry.loaded = false;
+          entry.sentBytes = data.byteLength;
           const delivered = await panel.webview
             .postMessage({ type: sendKind, name: uri.path.split('/').pop(), data })
             .then(
@@ -391,6 +788,12 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             );
           if (delivered) {
             loadedWebview = target;
+            entry.sent = stamp;
+          } else {
+            // 届かなかった読み込みの loaded は来ない。前の値に戻し、待っている命令を起こす
+            entry.loaded = prevLoaded;
+            entry.sentBytes = prevBytes;
+            this.wakeState(entry);
           }
           log(`${sendKind} を送った: ${note}・${data.byteLength} バイト・世代 ${gen}${delivered ? '' : '・届かず'}`);
           clearStatus();
@@ -465,7 +868,16 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       }
     };
 
-    const send = (kind: 'load' | 'reload') => (isPcb ? sendPcb(kind) : sendFile(kind));
+    // 読み込みの送信が進行中の間は entry.sending を数える（命令を配る前に、再読込が済むのを待てるように）
+    const send = async (kind: 'load' | 'reload') => {
+      entry.sending++;
+      try {
+        await (isPcb ? sendPcb(kind) : sendFile(kind));
+      } finally {
+        entry.sending--;
+        this.wakeState(entry);
+      }
+    };
 
     // glTF が参照している外部ファイル（.bin・画像）の監視。読むたびに参照先に合わせて張り直す
     const resourceWatchers = new Map<string, vscode.FileSystemWatcher>();
@@ -521,6 +933,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           return;
         }
         try {
+          // 読む前の更新時刻・大きさ（読んでいる間に変わっていれば、次に確かめたとき違いが出て再読込になる）
+          const st = await vscode.workspace.fs.stat(uri);
           const data = await vscode.workspace.fs.readFile(uri);
           if (gen !== generation) {
             log(`${kind} を破棄（読んでいる間に webview が替わった: 世代 ${gen} → ${generation}）`);
@@ -543,6 +957,10 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             // readFile は Node の Buffer を返す。Buffer は toJSON を持つので、そのまま送ると
             // {type:'Buffer', data:[…]} に化ける。素の Uint8Array に写してから送る
             // 送信の失敗は読み直しで取り戻さない（catch に落ちると同じものを二度送ってしまう）
+            const prevLoaded = entry.loaded;
+            const prevBytes = entry.sentBytes;
+            entry.loaded = false;
+            entry.sentBytes = data.byteLength;
             const delivered = await panel.webview
               .postMessage({ type: kind, name: uri.path.split('/').pop(), data: new Uint8Array(data), resources, missing })
               .then(
@@ -552,6 +970,14 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
                   return false;
                 },
               );
+            if (delivered) {
+              entry.sent = { mtime: st.mtime, size: st.size };
+            } else {
+              // 届かなかった読み込みの loaded は来ない。前の値に戻し、待っている命令を起こす
+              entry.loaded = prevLoaded;
+              entry.sentBytes = prevBytes;
+              this.wakeState(entry);
+            }
             const extra = resources ? `・参照先 ${Object.keys(resources).length} 個${missing.length ? `（見つからない ${missing.length} 個）` : ''}` : '';
             log(`${kind} を送った: ${data.byteLength} バイト${extra}・${attempt + 1} 回目${complete ? '' : '（不完全なまま）'}・世代 ${gen}${delivered ? '' : '・届かず'}`);
             return;
@@ -580,10 +1006,22 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
         return;
       }
       clearTimeout(timer);
+      entry.reloadPending = true;
       timer = setTimeout(() => {
         timer = undefined;
-        send('reload');
+        entry.reloadPending = false;
+        // send は sending を同期で増やすので、予約中 → 進行中の間に「何も無い」瞬間は無い
+        void send('reload');
+        this.wakeState(entry);
       }, RELOAD_DEBOUNCE_MS);
+    };
+    entry.requestReload = scheduleReload;
+    // デバウンスの予約を取り消す（ready・reinit・裏に回るとき）。待っている命令を起こす
+    const cancelReloadTimer = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      entry.reloadPending = false;
+      this.wakeState(entry);
     };
 
     // ワークスペース外のファイルも監視できるよう、親フォルダ＋ファイル名の相対パターンで張る
@@ -611,13 +1049,18 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           break;
         case 'ready': {
           ready = true;
+          // ready が来た印（alive にするのは init を送り終えてから。grace の決め打ちは ready が来ていないときだけ）
+          entry.readySeen = true;
+          // 作り直された webview は何も読んでいない
+          entry.loaded = false;
+          entry.sentBytes = undefined;
+          entry.sent = undefined;
           generation++;
           webviewId++;
           const id = webviewId;
           log(`ready（世代 ${generation}・個体 ${webviewId}）`);
           changedWhileHidden = false;
-          clearTimeout(timer);
-          timer = undefined;
+          cancelReloadTimer();
           // STEP / IGES のときだけ occt を載せる（読めなければ載せず、webview が案内を出す）。
           // 待つ間に保存で reload が先に届いても、webview は最初の load より前の reload を捨てるので害は無い
           const occt = cad ? await this.loadOcct() : undefined;
@@ -640,6 +1083,13 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             (ok) => ok || log('init が届かず'),
             (e) => log(`init の送信で例外: ${e}`),
           );
+          // 指示モード: init の後に、この uri の Claude の印を送り直す（裏から戻って作り直された webview に印を戻す）。
+          // id が空の point は印の同期だけで、webview は返事をしない。待っていた命令はこの後に送る
+          const syncMarks = this.claudeMarks.get(this.marksKey(uri));
+          if (syncMarks && syncMarks.length > 0) {
+            panel.webview.postMessage({ type: 'point', id: '', ops: [], claudeMarks: syncMarks });
+          }
+          markAlive();
           send('load');
           break;
         }
@@ -658,6 +1108,97 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
         case 'copyStlColors':
           this.copyStlColors(uri, msg.colors as { from: string; to: string }[]);
           break;
+        case 'loaded':
+          // load / reload の解析が終わった（ok が false なら読めなかった。待っている命令は止めず、そのまま実行して結果で分かるようにする）
+          log(`指示: webview が読み込みを終えた（${msg.ok ? 'ok' : '失敗'}・${typeof msg.bytes === 'number' ? msg.bytes : '?'} バイト）`);
+          // 送ったバイト数と違う loaded は前の読み込みのもの。新しい読み込みを済んだと見なさない。
+          // 失敗（ok:false）は読み込みの経路を通らない（error・kicadMissing）ことがあり、バイト数が合わないので、止めずに受ける
+          if (msg.ok && msg.bytes !== entry.sentBytes) {
+            log(`指示: 送ったバイト数（${entry.sentBytes ?? 'なし'}）と違う loaded なので読み込み済みにしない`);
+            break;
+          }
+          entry.loaded = true;
+          this.wakeState(entry);
+          break;
+        case 'pointResult': {
+          const resolveResult = entry.pending.get(msg.id);
+          if (!resolveResult) {
+            log(`指示: 待っていない結果を捨てた（id ${msg.id}・時間切れの後かもしれない）`);
+            break;
+          }
+          entry.pending.delete(msg.id);
+          resolveResult({
+            ok: !!msg.ok,
+            error: typeof msg.error === 'string' ? msg.error : undefined,
+            panel: tag,
+            png: toBytes(msg.png),
+            camera: msg.camera,
+            parts: msg.parts,
+            marks: msg.marks,
+            memo: typeof msg.memo === 'string' ? sanitizeMemo(msg.memo) : undefined,
+            section: msg.section === undefined ? undefined : sanitizeSection(msg.section),
+          });
+          break;
+        }
+        case 'sendMarks': {
+          // 「Claude に送る」。webview からの入力なので形を検査し、壊れた要素は捨ててから note.md にする
+          // 返事は必ず返す（返さないと webview が「送っています…」のまま残る）。seq は webview が振った連番をそのまま返す
+          const reply = (r: { ok: boolean; path?: string; error?: string }) =>
+            panel.webview.postMessage({ type: 'sendMarksResult', seq: msg.seq, ok: r.ok, path: r.path, error: r.error }).then(
+              (ok) => ok || log('指示: sendMarksResult が届かず'),
+              (e) => log(`指示: sendMarksResult の送信で例外: ${e}`),
+            );
+          try {
+            const camera = sanitizeCamera(msg.camera);
+            if (!this.pointing) {
+              reply({ ok: false, error: '指示の通り道が起動していません' });
+              break;
+            }
+            if (!camera) {
+              reply({ ok: false, error: '視点の情報が壊れていたので送れませんでした' });
+              break;
+            }
+            const result = await this.pointing.writeNote(
+              uri,
+              {
+                camera,
+                parts: sanitizeParts(msg.parts),
+                marks: sanitizeMarks(msg.marks),
+                memo: sanitizeMemo(msg.memo),
+                section: sanitizeSection(msg.section),
+              },
+              toBytes(msg.png),
+            );
+            if (result.ok && result.path) {
+              // コピーだけ失敗してもファイルは書けているので、ok のまま理由を添える
+              let copyError: string | undefined;
+              try {
+                await vscode.env.clipboard.writeText(`指示: ${result.path}`);
+                vscode.window.setStatusBarMessage(`Claude に送りました: ${result.path}（「指示: …」をクリップボードにコピー済み）`, 5000);
+              } catch (err) {
+                log(`指示: クリップボードにコピーできなかった: ${err}`);
+                copyError = `ファイルは書けましたが、クリップボードにコピーできませんでした（${result.path}）`;
+                vscode.window.setStatusBarMessage(`Claude に送りました: ${result.path}（クリップボードへのコピーは失敗）`, 5000);
+              }
+              reply({ ...result, ...(copyError ? { error: copyError } : {}) });
+            } else {
+              vscode.window.setStatusBarMessage(`Claude に送れませんでした: ${result.error ?? ''}`, 5000);
+              reply(result);
+            }
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            log(`指示: 「Claude に送る」で例外: ${message}`);
+            reply({ ok: false, error: `送れませんでした: ${message}` });
+          }
+          break;
+        }
+        case 'ghostRequest': {
+          // 「前の版」ボタン。ref は外からの入力（readPreviousVersion が検査する）
+          const ref = typeof msg.ref === 'string' ? msg.ref : '';
+          const r = await this.readGhost(uri, ref, tag);
+          panel.webview.postMessage(r.ok ? { type: 'ghostData', ref, ok: true, data: r.data } : { type: 'ghostData', ref, ok: false, error: r.error });
+          break;
+        }
         case 'reinit':
           // GPU の描画が戻らない。HTML を入れ直して webview を作り直す（作り直した側がまた ready を送ってくる）
           // 間隔の制限は自動の作り直しが繰り返すのを止めるためのもの。ボタンから頼まれたときは制限しない
@@ -669,11 +1210,18 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           log(`reinit: webview を作り直す${msg.manual ? '（ボタンから）' : ''}`);
           lastReinit = Date.now();
           ready = false;
+          entry.alive = false;
+          entry.wasAlive = false;
+          entry.readySeen = false;
+          entry.loaded = false;
+          entry.sentBytes = undefined;
+          entry.sent = undefined;
+          // 待っている命令は作り直しで消えるので、その場で失敗にする
+          this.failPending(entry, 'ビューアを作り直したため中断しました');
           generation++;
           webviewId++;
           abortExport();
-          clearTimeout(timer);
-          timer = undefined;
+          cancelReloadTimer();
           // buildHtml は毎回ちがう nonce を入れるので HTML が変わり、webview が読み込み直される
           panel.webview.html = this.buildHtml(panel.webview, mediaRoot, cad !== null);
           break;
@@ -684,17 +1232,35 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     // 破棄されなかった場合に備え、隠れている間の変更は表に戻ったときに読み直す
     let wasVisible = panel.visible;
     panel.onDidChangeViewState(() => {
+      // 指示モード: 最後に触った時刻（表に出た・active になった）を覚える
+      const becameVisible = panel.visible && !wasVisible;
       if (panel.visible !== wasVisible) {
         wasVisible = panel.visible;
         log(panel.visible ? '表に出た' : '裏に回った');
       }
+      if (becameVisible || (panel.visible && panel.active)) {
+        entry.lastTouched = Date.now();
+      }
+      if (becameVisible) {
+        // 破棄されずに表へ戻った webview に、裏の間に覚えた印を送る（破棄されていれば届かないだけで、ready でもう一度送られる）
+        void panel.webview
+          .postMessage({ type: 'point', id: '', ops: [], claudeMarks: this.claudeMarks.get(entry.marksKey) ?? [] })
+          .then(undefined, (e) => log(`指示: 印の同期の送信で例外: ${e}`));
+      }
+      // 裏に回ったら webview は無いものとして扱う
+      if (!panel.visible && entry.alive) {
+        entry.alive = false;
+        entry.wasAlive = true;
+        entry.readySeen = false;
+      }
       if (!panel.visible) {
+        // 待っている命令は裏に回った webview から返らないので、その場で失敗にする
+        this.failPending(entry, 'ビューアが裏に回ったため中断しました');
         // 保存の debounce 待ちや書き出し中だったなら、表に戻ったときにやり直す
         if (exporting || timer) {
           changedWhileHidden = true;
         }
-        clearTimeout(timer);
-        timer = undefined;
+        cancelReloadTimer();
         generation++;
         abortExport();
       } else if (changedWhileHidden) {
@@ -706,6 +1272,13 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     panel.onDidDispose(() => {
       log('閉じた');
       this.panels.delete(panel);
+      this.entries.delete(entry);
+      entry.disposed = true;
+      clearTimeout(entry.graceTimer);
+      entry.graceTimer = undefined;
+      for (const w of entry.waiters.splice(0)) w(false);
+      this.failPending(entry, 'ビューアが閉じられました');
+      this.wakeState(entry);
       disposed = true;
       abortExport();
       clearTimeout(timer);

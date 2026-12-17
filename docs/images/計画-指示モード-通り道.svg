@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" font-family="sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5F6368"/>
+    </marker>
+  </defs>
+  <rect width="100%" height="100%" fill="#FFFFFF"/>
+  <text x="24" y="36" font-size="18" font-weight="bold" fill="#202124">指示の通り道（ファイルで受け渡す）</text>
+
+  <!-- 列の見出し -->
+  <text x="112" y="72" font-size="12" fill="#5F6368" text-anchor="middle">Claude Code</text>
+  <text x="392" y="72" font-size="12" fill="#5F6368" text-anchor="middle">ワークスペースの _temp/pointing/</text>
+  <text x="648" y="72" font-size="12" fill="#5F6368" text-anchor="middle">拡張ホスト</text>
+  <text x="856" y="72" font-size="12" fill="#5F6368" text-anchor="middle">ビューア（webview）</text>
+
+  <!-- Claude -->
+  <rect x="24" y="88" width="176" height="344" rx="8" fill="#FEF3E2" stroke="#E08A00" stroke-width="2"/>
+  <text x="112" y="120" font-size="14" fill="#202124" text-anchor="middle">Claude</text>
+  <text x="112" y="140" font-size="12" fill="#5F6368" text-anchor="middle">命令を書く</text>
+  <text x="112" y="158" font-size="12" fill="#5F6368" text-anchor="middle">結果と画像を読む</text>
+
+  <!-- ファイル -->
+  <rect x="288" y="96" width="208" height="64" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="392" y="124" font-size="14" fill="#202124" text-anchor="middle">inbox/&lt;id&gt;.json</text>
+  <text x="392" y="144" font-size="12" fill="#5F6368" text-anchor="middle">命令（file・ops）</text>
+
+  <rect x="288" y="208" width="208" height="64" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="392" y="236" font-size="14" fill="#202124" text-anchor="middle">outbox/&lt;id&gt;.json・.png</text>
+  <text x="392" y="256" font-size="12" fill="#5F6368" text-anchor="middle">結果と撮った画面</text>
+
+  <rect x="288" y="336" width="208" height="80" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="392" y="364" font-size="14" fill="#202124" text-anchor="middle">latest/note.md・view.png</text>
+  <text x="392" y="384" font-size="12" fill="#5F6368" text-anchor="middle">ユーザーの印と描き込み</text>
+  <text x="392" y="402" font-size="12" fill="#5F6368" text-anchor="middle">（日時のフォルダにも同じもの）</text>
+
+  <!-- 拡張 -->
+  <rect x="568" y="88" width="160" height="344" rx="8" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="648" y="120" font-size="14" fill="#202124" text-anchor="middle">src/pointing.ts</text>
+  <text x="648" y="140" font-size="12" fill="#5F6368" text-anchor="middle">inbox を見張る</text>
+  <text x="648" y="158" font-size="12" fill="#5F6368" text-anchor="middle">file で宛先を決める</text>
+  <text x="648" y="176" font-size="12" fill="#5F6368" text-anchor="middle">Claude の印を覚える</text>
+
+  <!-- webview -->
+  <rect x="784" y="88" width="152" height="344" rx="8" fill="#F1F3F4" stroke="#80868B" stroke-width="2"/>
+  <text x="860" y="120" font-size="14" fill="#202124" text-anchor="middle">main.ts</text>
+  <rect x="800" y="144" width="120" height="56" rx="6" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="2"/>
+  <text x="860" y="168" font-size="14" fill="#202124" text-anchor="middle">marks.ts</text>
+  <text x="860" y="186" font-size="12" fill="#5F6368" text-anchor="middle">印・ペン・撮影</text>
+
+  <!-- Claude → ビューア（上段） -->
+  <line x1="200" y1="128" x2="284" y2="128" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="242" y="118" font-size="12" fill="#5F6368" text-anchor="middle">① 書く</text>
+  <line x1="496" y1="128" x2="564" y2="128" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="530" y="118" font-size="12" fill="#5F6368" text-anchor="middle">② 検知</text>
+  <line x1="728" y1="160" x2="796" y2="160" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="756" y="148" font-size="12" fill="#5F6368" text-anchor="middle">③ 伝える</text>
+
+  <!-- 結果（中段・破線） -->
+  <line x1="800" y1="240" x2="732" y2="240" stroke="#5F6368" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="766" y="230" font-size="12" fill="#5F6368" text-anchor="middle">④ 結果</text>
+  <line x1="568" y1="240" x2="500" y2="240" stroke="#5F6368" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="534" y="230" font-size="12" fill="#5F6368" text-anchor="middle">⑤ 書く</text>
+  <line x1="288" y1="240" x2="204" y2="240" stroke="#5F6368" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow)"/>
+  <text x="246" y="230" font-size="12" fill="#5F6368" text-anchor="middle">⑥ 読む</text>
+
+  <!-- ユーザー → Claude（下段） -->
+  <rect x="800" y="344" width="120" height="56" rx="6" fill="#FEF3E2" stroke="#E08A00" stroke-width="2"/>
+  <text x="860" y="368" font-size="14" fill="#202124" text-anchor="middle">ユーザー</text>
+  <text x="860" y="386" font-size="12" fill="#5F6368" text-anchor="middle">描く →「送る」</text>
+  <line x1="800" y1="376" x2="732" y2="376" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="766" y="366" font-size="12" fill="#5F6368" text-anchor="middle">Ⓐ 印と絵</text>
+  <line x1="568" y1="376" x2="500" y2="376" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="534" y="366" font-size="12" fill="#5F6368" text-anchor="middle">Ⓑ 書く</text>
+  <line x1="288" y1="376" x2="204" y2="376" stroke="#5F6368" stroke-width="2" marker-end="url(#arrow)"/>
+  <text x="246" y="366" font-size="12" fill="#5F6368" text-anchor="middle">Ⓒ 読む</text>
+
+  <text x="24" y="464" font-size="12" fill="#5F6368">①〜⑥: Claude がビューアを操作する（実線が命令、破線が結果）。Ⓐ〜Ⓒ: ユーザーが描いたものを Claude に渡す。</text>
+
+  <rect x="24" y="488" width="16" height="16" fill="#E8F0FE" stroke="#3B6FD8"/>
+  <text x="48" y="501" font-size="12" fill="#5F6368">新しく作る</text>
+  <rect x="136" y="488" width="16" height="16" fill="#F1F3F4" stroke="#80868B"/>
+  <text x="160" y="501" font-size="12" fill="#5F6368">既にある</text>
+  <rect x="240" y="488" width="16" height="16" fill="#FEF3E2" stroke="#E08A00"/>
+  <text x="264" y="501" font-size="12" fill="#5F6368">外のもの</text>
+</svg>

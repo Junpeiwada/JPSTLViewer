@@ -131,7 +131,8 @@ body[data-theme='dark'] {
 }
 
 .popover {
-  top: 56px;
+  /* 指示の帯を開いている間は pointUi.ts が --popover-top を帯の下に入れる（帯に重ならない）。閉じていれば今までどおり 56px */
+  top: var(--popover-top, 56px);
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
@@ -241,6 +242,43 @@ body[data-theme='dark'] {
   background: var(--border);
 }
 
+/* 断面で切っているときの「断面」ボタン（ポップオーバーを閉じていても押された見た目にして、切っていることに気づけるようにする） */
+#panel button.sectionOn {
+  background: var(--border);
+  border-color: var(--fg);
+}
+
+#sectionAxes {
+  display: flex;
+  gap: 4px;
+}
+
+#sectionAxes button {
+  flex: 1;
+}
+
+.popover #sectionAxes button.on {
+  background: var(--border);
+  border-color: var(--fg);
+}
+
+#sectionPanel label {
+  display: grid;
+  grid-template-columns: 2.5em 140px 5.5em;
+  align-items: center;
+  gap: 6px;
+}
+
+#sectionPanel output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#sectionPanel button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 #colorPanel .row[hidden],
 #stlColors[hidden] {
   display: none;
@@ -295,6 +333,20 @@ body[data-theme='dark'] {
 }
 
 #panel button[hidden] {
+  display: none;
+}
+
+/* 印（Claude の点など）の 2D canvas。canvas の上に重ねるだけで、マウス操作は通す */
+#marks {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+/* 印も道具も無い間は出さない（空の透明 canvas を WebGL の上に重ねたままにしない） */
+#marks[hidden] {
   display: none;
 }
 
@@ -379,6 +431,273 @@ body[data-theme='dark'] #measure {
 #measure .axes {
   font-size: 10px;
   font-weight: 400;
+}
+
+/*
+ * 指示モード（pointUi.ts）。「指示」を押すまで DOM は無い。
+ * 帯（道具）は左上のツールバーの下、一覧は右。縁取りと札は 3D の上に重ねるだけでマウス操作は通す
+ * 帯・一覧・札の top は、ツールバーの実際の高さに合わせて pointUi.ts が入れる変数
+ * （--point-band-top・--point-list-top・--point-badge-top。入る前の既定は 56px / 104px）。
+ * 地と文字と枠は、ビューアの背景プリセットで決まる --panel・--fg・--border を組で使う（--vscode-* と混ぜない）
+ */
+body {
+  /* 赤・青・緑（--point-red・--point-blue・--point-green）は marks.ts の MARK_COLORS を pointUi.ts が流す（値をここに書かない） */
+  --point-claude: #7b3fe4;
+  --point-color: var(--point-red); /* いま選んでいる色（縁取り・札） */
+}
+
+body[data-point-color='blue'] {
+  --point-color: var(--point-blue);
+}
+
+body[data-point-color='green'] {
+  --point-color: var(--point-green);
+}
+
+/* 描く道具を選んでいる間はカーソルをペン先にする */
+body.pointTool #view {
+  cursor: crosshair;
+}
+
+#pointBand,
+#pointList {
+  position: absolute;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+#pointBand[hidden],
+#pointList[hidden],
+#pointFrame[hidden],
+#pointBadge[hidden] {
+  display: none;
+}
+
+#pointBand {
+  top: var(--point-band-top, 56px);
+  left: 12px;
+  right: 240px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+}
+
+#pointBand button {
+  font: inherit;
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+#pointBand button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+#pointBand button.active {
+  color: #fff;
+  background: var(--point-color);
+  border-color: var(--point-color);
+}
+
+#pointBand .pointColors {
+  display: flex;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+#pointBand button.pointColor {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--card-color);
+}
+
+.c-red {
+  --card-color: var(--point-red);
+}
+
+.c-blue {
+  --card-color: var(--point-blue);
+}
+
+.c-green {
+  --card-color: var(--point-green);
+}
+
+/* 選んでいる色は輪で示す（塗りは色そのままにして区別を保つ） */
+#pointBand button.pointColor.active {
+  background: var(--card-color);
+  border-color: var(--fg);
+  box-shadow: 0 0 0 2px var(--panel), 0 0 0 3px var(--fg);
+}
+
+#pointBand button.pointSend {
+  margin-left: auto;
+  color: #fff;
+  background: var(--point-green);
+  border-color: var(--point-green);
+}
+
+#pointList {
+  top: var(--point-list-top, 56px);
+  right: 12px;
+  bottom: 48px;
+  width: 216px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  overflow-y: auto;
+}
+
+/* 幅が狭いときは、一覧を帯の下へ回し、背の高さを抑えて 3D を覆い尽くさない（pointUi.ts の NARROW_PX と同じ値） */
+@media (max-width: 559px) {
+  #pointBand {
+    right: 12px;
+  }
+
+  #pointList {
+    left: 12px;
+    width: auto;
+    bottom: auto;
+    max-height: 35vh;
+  }
+}
+
+#pointList .pointHead {
+  margin-top: 4px;
+  opacity: 0.7;
+}
+
+#pointList .pointItems {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#pointList .pointEmpty {
+  opacity: 0.55;
+}
+
+#pointList .pointCard {
+  padding: 4px 6px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--card-color);
+  border-radius: 5px;
+}
+
+#pointList .pointCard.claude {
+  border-color: var(--point-claude);
+  border-left-color: var(--point-claude);
+  border-style: dashed;
+}
+
+#pointList .pointCardHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--card-color);
+}
+
+#pointList .pointCard.claude .pointCardHead {
+  color: var(--point-claude);
+}
+
+#pointList .pointCardBody {
+  overflow-wrap: anywhere;
+}
+
+#pointList .pointCardCoords {
+  font-size: 0.85em;
+  opacity: 0.7;
+  overflow-wrap: anywhere;
+}
+
+#pointList .pointMemoInput {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 3px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 5px;
+}
+
+#pointList .pointDel {
+  font: inherit;
+  line-height: 1;
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  cursor: pointer;
+}
+
+#pointMemo {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+
+#pointResult {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+#pointResult:empty {
+  display: none;
+}
+
+#pointResult.ok {
+  color: var(--point-green);
+}
+
+#pointResult.error {
+  color: var(--point-red);
+}
+
+/* 描くモード: 3D の枠を道具の色で縁取り、左上に札を出す */
+#pointFrame {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 3px solid var(--point-color);
+  pointer-events: none;
+}
+
+#pointBadge {
+  position: absolute;
+  top: var(--point-badge-top, 104px);
+  left: 20px;
+  padding: 3px 10px;
+  color: #fff;
+  background: var(--point-color);
+  border-radius: 5px;
+  pointer-events: none;
 }
 
 /* 基板のとき、ツールバーを右端まで伸ばして「KiCad で開く」を右に寄せる */

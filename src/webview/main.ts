@@ -12,6 +12,10 @@ import parseWorkerCode from 'parse-worker-code';
 import type { GlbLayers } from './glb';
 import { disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
+import { Marks, type ClaudeMark, type Tool, type UserMark } from './marks';
+import { isVec3 } from './markStore';
+import { dirFromCad, dirToCad, fromCad, toCad, type Vec3 } from './axes';
+import { IS_MAC, createPointUi, type PointUi } from './pointUi';
 import { fromGeomData, parseModel, type ParsedModel } from './parse';
 import type { ParseRequest } from './parseWorker';
 import cadWorkerCode from 'cad-worker-code';
@@ -31,7 +35,15 @@ interface ViewState {
   up: number[];
   segments: number[][];
   bytes: number; // 覚えたときのファイルの長さ。変わっていたら計測の線は捨てる（形が変わって宙に浮くので）
+  // 指示モード。計測の線と違い、ファイルの長さが変わっても捨てない（自動では消さない）
+  marks?: UserMark[];   // ユーザーの描き込み（CAD の軸・mm）
+  pointMemo?: string;   // 「全体への指示」の欄の文字
+  pointOpen?: boolean;  // 道具の帯と一覧を開いているか
+  section?: Section | null; // 断面（CAD の軸・mm）。描き込みと同じ扱いで、ファイルの長さが変わっても捨てない
 }
+
+/** 断面。axis は CAD の軸、at は mm。at より＋側を切り落とす（−側が残る） */
+interface Section { axis: 'x' | 'y' | 'z'; at: number }
 const VIEW_SAVE_DELAY_MS = 300;
 // コンテキストを失ってからこの時間内に戻らなければ、webview を作り直してもらう
 const CONTEXT_RESTORE_WAIT_MS = 3000;
@@ -52,6 +64,17 @@ const FILL_DIR = new THREE.Vector3(0.5, -1, -0.35).normalize(); // 下からの�
 const FLOOR_RADIUS = 80;                                  // 床の半径（モデル半径の倍数）
 const FOG_NEAR = 2;                                       // 霧の掛かり始め（注視点より奥へモデル半径の何倍か）
 const FOG_FAR = 20;                                       // 床が背景色に溶けきる距離（同上）
+const SETTLE_FRAMES = 4;                                  // 撮る前に、読み込み・表示の直後の描画ループがこの回数描いて落ち着くのを待つ
+const SETTLE_MAX_WAIT_MS = 1500;                          // 待つ上限（隠れた webview は requestAnimationFrame が止まるので時間切れで撮る）
+const SETTLE_RENDERS = 2;                                 // 撮る直前に続けて描く回数（影・陰りの描画先が最初の 1 回で埋まりきらない対策）
+const SEND_RESULT_TIMEOUT_MS = 30000;                     // 「Claude に送る」の返事を待つ上限
+const CAMERA_DIST_MIN_RATIO = 0.05;                       // camera の op の dist の下限（モデルの外接球の半径の倍数。これより近いと何も写らない）
+const CAMERA_DIST_MAX_RATIO = 200;                        // 同じく上限（far の 400 倍より手前に収める）
+const GHOST_REF = 'HEAD';                                 // 「前の版」ボタンが頼む版
+const GHOST_PREV_COLOR = '#e5484d';                       // 前の版の色（半透明の赤）
+const GHOST_CUR_COLOR = '#30a46c';                        // 今の版の色（半透明の緑。重ねている間だけ）
+const GHOST_OPACITY = 0.45;                               // 前の版・今の版の不透明度
+const GHOST_ERROR_PREFIX = '前の版を重ねられません: ';       // 画面に出す理由の頭（成功したとき・消したときに、これで始まる表示だけ消す）
 // ======================================================================
 
 // 画面の部品はここで組み立てる。HTML 側に置くと、拡張を入れ直してウィンドウを
@@ -65,6 +88,8 @@ document.body.insertAdjacentHTML(
   <label>背景 <select id="background"></select></label>
   <button id="fit" title="全体が収まる視点に戻す（F）">全体表示</button>
   <button id="lightsBtn" title="ライトの強さを調整する">ライト</button>
+  <button id="sectionBtn" title="軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）">断面</button>
+  <button id="ghostBtn" title="git の前の版（HEAD）を半透明の赤、今の版を半透明の緑で重ねて、変わった所を見る。もう一度押すと消す" disabled>前の版</button>
   <button id="measureBtn" title="クリックした 2 点の間の長さを測る（M）。頂点の近くは頂点に吸着、Alt を押しながらで吸着しない">計測</button>
   <button id="measureClear" title="計測の線をすべて消す（Esc）" hidden>計測を消す</button>
   <button id="layersBtn" title="基板の層（部品・シルク・銅など）を表示・非表示にする" hidden>層</button>
@@ -81,6 +106,15 @@ document.body.insertAdjacentHTML(
   ${LIGHTS.map((l) => `<label title="${l.title}"><span>${l.label}</span><input id="${l.key}" type="range" min="0" max="${l.max}" step="0.05"><output id="${l.key}Val"></output></label>`).join('')}
   <label id="maskRow" title="基板のレジスト（緑の半透明の層）の濃さ。下の銅の配線の見えやすさが変わる" hidden><span>レジストの濃さ</span><input id="maskOpacity" type="range" min="0" max="1" step="0.05"><output id="maskOpacityVal"></output></label>
   <button id="lightsReset">既定に戻す</button>
+</div>
+<div id="sectionPanel" class="popover" hidden>
+  <div id="sectionAxes">
+    <button data-axis="x" title="X 軸に垂直な面で切る">X</button>
+    <button data-axis="y" title="Y 軸に垂直な面で切る">Y</button>
+    <button data-axis="z" title="Z 軸に垂直な面で切る">Z</button>
+  </div>
+  <label title="切る位置（CAD の軸の値・mm）。この位置より＋側を切り落とす"><span>位置</span><input id="sectionAt" type="range" min="0" max="1" step="0.1"><output id="sectionAtVal"></output></label>
+  <button id="sectionOff" title="断面を解除する（モデル全体を見る）">切らない</button>
 </div>
 <div id="layers" class="popover" hidden>
   <div id="layerList"></div>
@@ -119,8 +153,15 @@ const ui = {
   copyColor: document.getElementById('copyColor') as HTMLButtonElement,
   lightsBtn: document.getElementById('lightsBtn') as HTMLButtonElement,
   lights: document.getElementById('lights') as HTMLElement,
+  sectionBtn: document.getElementById('sectionBtn') as HTMLButtonElement,
+  sectionPanel: document.getElementById('sectionPanel') as HTMLElement,
+  sectionAxes: Array.from(document.querySelectorAll<HTMLButtonElement>('#sectionAxes button')),
+  sectionAt: document.getElementById('sectionAt') as HTMLInputElement,
+  sectionAtVal: document.getElementById('sectionAtVal') as HTMLOutputElement,
+  sectionOff: document.getElementById('sectionOff') as HTMLButtonElement,
   maskRow: document.getElementById('maskRow') as HTMLElement,
   lightsReset: document.getElementById('lightsReset') as HTMLButtonElement,
+  ghostBtn: document.getElementById('ghostBtn') as HTMLButtonElement,
   measureBtn: document.getElementById('measureBtn') as HTMLButtonElement,
   measureClear: document.getElementById('measureClear') as HTMLButtonElement,
   layersBtn: document.getElementById('layersBtn') as HTMLButtonElement,
@@ -181,6 +222,20 @@ let contextLost = false;
 let receivedLoad = false; // この webview で最初の load を受け取ったか
 const CONTEXT_LOST_MESSAGE = 'GPU の描画が途切れました。復帰を待っています…';
 let contextRestoreTimer: ReturnType<typeof setTimeout> | undefined;
+
+// 前の版（git の前の版を重ねて見比べる）。ViewState には覚えない（再読込・タブの切り替えで消えてよい）
+const ghostPrevMat = new THREE.MeshStandardMaterial({
+  color: GHOST_PREV_COLOR, roughness: 0.8, metalness: 0, side: THREE.DoubleSide, transparent: true, opacity: GHOST_OPACITY, depthWrite: false,
+});
+// 重ねている間の、glTF の今の版のメッシュに使う材質（STL / 3MF は modelMat を緑にして使う）
+const ghostCurMat = new THREE.MeshStandardMaterial({
+  color: GHOST_CUR_COLOR, roughness: 0.8, metalness: 0, side: THREE.DoubleSide, transparent: true, opacity: GHOST_OPACITY, depthWrite: false,
+});
+/** 重ねている前の版。group は content の子（userData.ghost）。glTF のときは gltf に読み込み結果を持つ */
+let ghost: { group: THREE.Group; gltf: GltfModel | null; ref: string } | null = null;
+let ghostSeq = 0;               // 重ねる・消すたびに進める。解析中の古い結果を捨てる目印
+let ghostRequesting = false;    // ボタンで頼んで、届く・重ね終わるのを待っている
+let ghostToken = 0;             // ボタンで頼むたびに進める（押し直しの見分け）
 
 /** ファイルに埋め込まれた色の一覧（多い順）と、三角形ごとの色の番号 */
 interface StlPalette {
@@ -317,6 +372,7 @@ renderer.toneMapping = THREE.NeutralToneMapping;
 renderer.toneMappingExposure = 1.15;
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+renderer.localClippingEnabled = true; // 断面（材質の clippingPlanes）を効かせる。平面を持たない材質には影響しない
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 10000);
@@ -393,12 +449,91 @@ overlay.visible = false;
 model.add(overlay);
 
 // ---- 長さの計測（画面に重ねる定規）----
-const measure = new Measure(canvas, camera, content, (o) => o !== overlay, () => {
+// レイを当てる対象（計測と印で同じ絞り込みを使う）
+/** marks.overlay（面の塗り。userData.overlay が付いたグループ）の中の物か */
+function inMarksOverlay(o: THREE.Object3D): boolean {
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+    if (p.userData.overlay === true) {
+      return true;
+    }
+  }
+  return false;
+}
+/** 前の版（userData.ghost が付いたグループ）の中の物か。当たり判定・計測・印の対象にしない */
+function inGhost(o: THREE.Object3D): boolean {
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+    if (p.userData.ghost === true) {
+      return true;
+    }
+  }
+  return false;
+}
+const isPickable = (o: THREE.Object3D) => o !== overlay && !inMarksOverlay(o) && !inGhost(o);
+const measure = new Measure(canvas, camera, content, isPickable, () => {
+  if (measure.active && marks.tool !== 'none') {
+    marks.setTool('none'); // 計測と描く道具は同時に使わない（計測の線は残る）
+  }
   ui.measureBtn.classList.toggle('active', measure.active);
   ui.measureClear.hidden = !measure.hasSegments;
   requestMeasureDraw();
   scheduleViewSave();
 });
+
+// ---- 印（Claude の点など。2D の canvas に重ねる）----
+// content のローカル座標とファイルの CAD の軸の関係（axes.ts）。origin は読み込みのたびに更新する
+let axesOrigin: Vec3 = [0, 0, 0];
+let pointUi: PointUi | null = null;
+let claudeMarkList: ClaudeMark[] = []; // 届いている Claude の印（一覧の表示用。描くのは marks）
+let pointMemo = '';                    // 「全体への指示」の欄の文字（欄を開く前でも ViewState に残す）
+let userMarksSnapshot: UserMark[] = []; // ViewState に覚える描き込みの写し。Marks の onChange のときだけ取り直す（視点を回すたびに深い写しを作らない）
+const marks = new Marks(
+  canvas,
+  camera,
+  content,
+  () => ({ kind: isGltf ? 'gltf' : 'file', origin: axesOrigin }),
+  // 撮影の直前の描き直し。1 回では影・陰りが落ち着かないことがあるので続けて描く（F3。waitSettled と組）
+  () => {
+    resize(); // 大きさが変わった直後でも、canvas の実寸と見た目の比をそろえてから描く
+    if (!contextLost) {
+      for (let i = 0; i < SETTLE_RENDERS; i++) {
+        composer.render();
+      }
+    }
+  },
+  {
+    pickable: isPickable,
+    partOf: partNameOf,
+    onChange: () => {
+      userMarksSnapshot = marks.getUserMarks();
+      pointUi?.refresh(userMarksSnapshot); // 同じ写しを渡す（打鍵のたびに getUserMarks を 2 回取らない）
+      requestMeasureDraw();
+      scheduleViewSave();
+    },
+    // 面の塗りの描き直しは描画ループの予約に乗せる（撮影の直前は renderNow が別に描く）
+    requestRender: () => {
+      rasterDirty = true;
+    },
+  },
+);
+
+// 面の塗り（marks.overlay）は content に常駐させる。モデルの入れ替え（STL の読み直し・glTF の root の入れ替え）は
+// content の子の model・g.root だけを触るので、overlay は残る。当たり判定は isPickable、全体表示・外接箱は g.root と
+// model のジオメトリだけから測る、部品の一覧は gltfModel.parts、三角形の数は読んだ形から数えるので、overlay は混ざらない
+content.add(marks.overlay);
+
+/** 当たった Object3D から、部品パネルの部品名をたどる。部品の無いファイル（STL・3MF・基板・部品 1 つの glTF）は undefined */
+function partNameOf(o: THREE.Object3D): string | undefined {
+  if (!gltfModel || gltfModel.parts.length < 2) {
+    return undefined;
+  }
+  for (let p: THREE.Object3D | null = o; p; p = p.parent) {
+    const part = gltfModel.parts.find((x) => x.object === p);
+    if (part) {
+      return part.label;
+    }
+  }
+  return undefined;
+}
 
 // ---- ポストプロセス：MSAA ＋ GTAO（隅や接地部の陰り）----
 const composer = new EffectComposer(
@@ -429,6 +564,7 @@ function clearGltf() {
 
 /** 解析済みの形（parse.ts。向きと法線は直してある）を画面に置く */
 function loadModel(parsed: ParsedModel, fit: boolean) {
+  clearGhost(false); // 今のファイルが読み直されたら前の版の重ねは消す（この後の applyLook が材質を戻す）
   const geom = fromGeomData(parsed.geom);
   const overGeom = parsed.overlay ? fromGeomData(parsed.overlay.geom) : null;
   geom.computeBoundingBox();
@@ -440,6 +576,7 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   // 後から box.min.y を読むと 0 になり、重ねる層が縦に動かない（裏に部品がある基板でレジストが部品の高さぶん浮く）
   const shift = new THREE.Vector3(-center.x, -box.min.y, -center.z);
   geom.translate(shift.x, shift.y, shift.z);
+  axesOrigin = [shift.x, shift.y, shift.z]; // 印の CAD 座標 → ローカル座標の移動量
   geom.computeBoundingSphere();
   // 重ねる層は本体と同じ量だけ動かす（本体と同じ位置に重なるように）
   overGeom?.translate(shift.x, shift.y, shift.z);
@@ -454,6 +591,7 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   overlay.visible = overGeom !== null;
   radius = Math.max(geom.boundingSphere!.radius, 1e-3);
   hasModel = true;
+  pointUi?.setEnabled(true);
   palette = parsed.colors && makePalette(
     parsed.colors.colors,
     parsed.colors.faceColor,
@@ -465,10 +603,11 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   applyStlColors();
   buildStlColorRows();
   buildLayerRows();
-  applyLayerVisibility();
+  applyLayerVisibility(false);
   applyLook();
 
   layoutScene();
+  syncSectionUi(); // 断面のスライダーの範囲を新しいモデルに合わせる
   if (fit) {
     fitView();
   }
@@ -483,6 +622,7 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
 
 /** 読み込んだ glTF を画面に置く。床に接地させ、XZ は原点中心に */
 function loadGltfModel(g: GltfModel, fit: boolean) {
+  clearGhost(false); // 今のファイルが読み直されたら前の版の重ねは消す
   clearGltf();
   // STL 用のメッシュは空にして隠す（計測・層の処理が古い形を見ないように）
   model.geometry.dispose();
@@ -499,21 +639,24 @@ function loadGltfModel(g: GltfModel, fit: boolean) {
   const size = box.getSize(new THREE.Vector3());
   const center = box.getCenter(new THREE.Vector3());
   g.root.position.set(-center.x, -box.min.y, -center.z);
+  axesOrigin = g.root.position.toArray() as Vec3;
   content.add(g.root);
   gltfModel = g;
   radius = Math.max(box.getBoundingSphere(new THREE.Sphere()).radius, 1e-3);
   modelTop = size.y;
   hasModel = true;
+  pointUi?.setEnabled(true);
   palette = null;
   stlHasColors = true; // プリセットで描くときに「ファイルの色を使う」を選べる
   layers = null;
   applyStlColors();
   buildStlColorRows();
   buildLayerRows();
-  applyLayerVisibility();
+  applyLayerVisibility(false);
   applyLook();
 
   layoutScene();
+  syncSectionUi();
   if (fit) {
     fitView();
   }
@@ -582,8 +725,25 @@ function buildLayerRows() {
   }
 }
 
+/** 部品・層のチェックボックスの見た目を、隠している key の集合に合わせる（手で切り替えたときと parts の op で共通） */
+function syncLayerChecks(hidden: ReadonlySet<string>) {
+  for (const box of Array.from(ui.layerList.querySelectorAll<HTMLInputElement>('input'))) {
+    box.checked = !hidden.has(box.dataset.key ?? '');
+  }
+}
+
 /** 隠した層の三角形を外すインデックスを本体と重ねる層に張る（ジオメトリは作り直さない）。何も隠さないときは外して元どおり */
-function applyLayerVisibility() {
+function applyLayerVisibility(notify = true) {
+  applyLayerVisibilityBody();
+  // STL の層の切り替えはインデックスを張り替えるので、面の塗りを拾い直させる（表示を当てた後に）。
+  // glTF の部品の切り替えでは呼ばない（塗りの visible は元のメッシュの表示に連動し、2D の札は applyLayerVisibilityBody が描き直しを予約する）。
+  // 読み込み中（loadModel / loadGltfModel の途中）は読み込みの後で modelChanged を呼ぶので知らせない
+  if (notify && !gltfModel) {
+    marks.modelChanged();
+  }
+}
+
+function applyLayerVisibilityBody() {
   if (gltfModel) {
     // glTF は部品のノードごと隠す
     for (const p of gltfModel.parts) {
@@ -653,6 +813,7 @@ function layoutScene() {
   camera.updateProjectionMatrix();
 
   gtao.updateGtaoMaterial({ radius: r * 0.12, distanceExponent: 1.5, thickness: r * 0.05, scale: 1 });
+  updateClipPlanes(); // content の位置（lift）が変わると、断面のワールド座標の平面も動く
 }
 
 function fitView() {
@@ -687,6 +848,8 @@ function applyLook() {
   const useStlColor = stlHasColors && look.useStlColor;
   applyMaterial(modelMat, look.material, look.color, useStlColor);
   applyGltfMaterials();
+  applyGhostLook(); // 前の版を重ねている間は、今の版の材質を半透明の緑に差し替える（プリセットを切り替えても毎回ここで当て直す）
+  applyClipToMaterials(); // 材質が作り直された（プリセットの切り替え・読み込み）後でも断面が外れないように毎回付ける
   // ファイルの材質で描いているときは、色を選ぶ意味がない
   ui.colorBtn.disabled = fileMaterial;
   if (fileMaterial && !ui.colorPanel.hidden) {
@@ -732,6 +895,7 @@ function applyLook() {
     (document.getElementById(`${l.key}Val`) as HTMLOutputElement).value = look[l.key].toFixed(2);
   }
   // 濃さのスライダーは重ねる層があるとき（KiCad 基板）だけ出す
+  updateGhostUi(); // 読み込めたら「前の版」ボタンを押せるようにする
   ui.maskRow.hidden = !overlay.visible;
   (document.getElementById('maskOpacity') as HTMLInputElement).value = String(look.maskOpacity);
   (document.getElementById('maskOpacityVal') as HTMLOutputElement).value = look.maskOpacity.toFixed(2);
@@ -841,6 +1005,7 @@ ui.copyColor.addEventListener('click', () => {
 const popovers: [HTMLButtonElement, HTMLElement][] = [
   [ui.colorBtn, ui.colorPanel],
   [ui.lightsBtn, ui.lights],
+  [ui.sectionBtn, ui.sectionPanel],
   [ui.layersBtn, ui.layers],
 ];
 for (const [btn, pane] of popovers) {
@@ -863,9 +1028,7 @@ for (const l of LIGHTS) {
 );
 ui.layersAll.addEventListener('click', () => {
   setLook({ hiddenLayers: [] });
-  for (const box of Array.from(ui.layerList.querySelectorAll<HTMLInputElement>('input'))) {
-    box.checked = true;
-  }
+  syncLayerChecks(new Set());
   applyLayerVisibility();
 });
 ui.lightsReset.addEventListener('click', () =>
@@ -876,22 +1039,553 @@ ui.lightsReset.addEventListener('click', () =>
     camLight: DEFAULT_LOOK.camLight,
   }),
 );
+// ---- 断面（軸と位置で切る。at より＋側を切り落とし、−側を残す）----
+// 切るのはモデル（STL の model・重ねる層・glTF の材質）と面の塗りだけ。床・影受け・グリッド・印の線は切らない。
+// three の切り取り平面（材質の clippingPlanes。ワールド座標）で切る。同じ平面を marks.setClip / measure.setClip にも渡す。
+// 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）にも同じ平面を渡して、切り落とした部分が陰りを作らないようにする。
+// 切り口のふたは作らない（中が空洞に見える）
+const SECTION_STEP = 0.1;                         // 位置のスライダーの刻み（mm）
+const SECTION_AXIS_INDEX = { x: 0, y: 1, z: 2 } as const;
+let section: Section | null = null;               // いま切っている断面（切っていなければ null）
+let sectionAxis: Section['axis'] = 'z';           // パネルで選んでいる軸（切っていないときも覚える）
+let clipPlanes: THREE.Plane[] = [];               // 現在のワールド座標の平面（空なら切らない）
+
+/** 位置を刻みに丸める（小数の誤差を残さない） */
+function roundAt(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
+/** モデルの外接箱の、CAD の軸 axis の範囲（mm）。モデルが無ければ null */
+function modelRangeCad(axis: Section['axis']): [number, number] | null {
+  if (!hasModel) {
+    return null;
+  }
+  const target = gltfModel ? gltfModel.root : model; // 面の塗り（marks.overlay）は含めない
+  content.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(target);
+  if (box.isEmpty()) {
+    return null;
+  }
+  const inv = content.matrixWorld.clone().invert();
+  const kind = isGltf ? 'gltf' : 'file';
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < 8; i++) {
+    const p = new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    const c = toCad(p.applyMatrix4(inv).toArray(), kind, axesOrigin)[SECTION_AXIS_INDEX[axis]];
+    lo = Math.min(lo, c);
+    hi = Math.max(hi, c);
+  }
+  return [lo, hi];
+}
+
+/** 断面の画面（軸のボタン・スライダー・「断面」ボタンの押された見た目）を section に合わせる。読み込みのたびに範囲も取り直す */
+function syncSectionUi() {
+  const axis = section?.axis ?? sectionAxis;
+  const range = modelRangeCad(axis);
+  let lo = range ? Math.floor(range[0] / SECTION_STEP) * SECTION_STEP : 0;
+  let hi = range ? Math.ceil(range[1] / SECTION_STEP) * SECTION_STEP : 1;
+  // 復元した断面の位置が新しいモデルの範囲の外でも、スライダーが黙って丸めて断面が跳ばないよう、範囲を位置まで広げる
+  if (section) {
+    lo = Math.min(lo, Math.floor(section.at / SECTION_STEP) * SECTION_STEP);
+    hi = Math.max(hi, Math.ceil(section.at / SECTION_STEP) * SECTION_STEP);
+  }
+  ui.sectionAt.min = String(roundAt(lo));
+  ui.sectionAt.max = String(roundAt(hi));
+  // 切っていないときの位置は範囲の真ん中（軸のボタンを押すとそこで切り始める）
+  const at = section ? section.at : roundAt((lo + hi) / 2);
+  ui.sectionAt.value = String(at);
+  ui.sectionAtVal.value = `${at.toFixed(1)} mm`;
+  for (const b of ui.sectionAxes) {
+    b.classList.toggle('on', b.dataset.axis === axis);
+  }
+  ui.sectionOff.disabled = !section;
+  // 切っているときは「断面」ボタンを押された見た目にして、切っていることに気づけるようにする
+  ui.sectionBtn.classList.toggle('sectionOn', !!section);
+  ui.sectionBtn.title = section
+    ? `断面で切っている（${section.axis.toUpperCase()} = ${section.at.toFixed(1)} mm より＋側を切り落とし）。押すと設定を開く`
+    : '軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）';
+}
+
+/** CAD の軸の断面 → ワールド座標の平面にして、材質・marks・measure に渡す。content の位置・モデルの置き方が変わるたびに呼ぶ */
+function updateClipPlanes() {
+  content.updateMatrixWorld(true);
+  const planes: THREE.Plane[] = [];
+  if (section) {
+    const kind = isGltf ? 'gltf' : 'file';
+    const i = SECTION_AXIS_INDEX[section.axis];
+    // at より＋側を切り落とす＝残るのは「軸の値 ≦ at」。three は平面との符号つき距離が負の側を切るので、法線は −軸にする
+    const normalCad: Vec3 = [0, 0, 0];
+    normalCad[i] = -1;
+    const pointCad: Vec3 = [0, 0, 0];
+    pointCad[i] = section.at;
+    const n = new THREE.Vector3(...dirFromCad(normalCad, kind)).normalize();
+    const p = new THREE.Vector3(...fromCad(pointCad, kind, axesOrigin));
+    planes.push(new THREE.Plane().setFromNormalAndCoplanarPoint(n, p).applyMatrix4(content.matrixWorld));
+  }
+  clipPlanes = planes;
+  applyClipToMaterials();
+  marks.setClip(planes.slice());
+  measure.setClip(planes.slice());
+  requestRaster();
+}
+
+/** 切り取り平面をモデルの材質にだけ付ける。材質が作り直されても外れないよう、applyLook のたびにも呼ぶ */
+function applyClipToMaterials() {
+  const planes = clipPlanes.length > 0 ? clipPlanes : null;
+  const set = (m: unknown) => {
+    const mat = m as THREE.Material | null | undefined;
+    if (mat && mat.isMaterial) {
+      mat.clippingPlanes = planes;
+      mat.clipShadows = true; // 影も切った後の形にする（切り落とした部分の影が残らない）
+    }
+  };
+  set(modelMat);
+  set(overlayMat);
+  set(ghostPrevMat);
+  set(ghostCurMat);
+  // gtao.normalMaterial（AO の法線・深度の描画）には付けない。上書き材質は床・影受けも同じ平面で切ってしまい、
+  // X・Y の断面で床の AO に継ぎ目が出る。床だけ隠す方法は GTAOPass に無く（隠せるのは点・線だけ）、隠すと床の接地の陰りも消える。
+  // 代わりに、切り落とした部分が AO にだけ残る（モデルの深度には入る）ことを許す
+  if (gltfModel) {
+    for (const mesh of gltfModel.meshes) {
+      for (const m of [mesh.material, mesh.userData.fileMaterial].flat()) {
+        set(m);
+      }
+    }
+  }
+  for (const m of presetMaterials.values()) {
+    set(m);
+  }
+}
+
+/** 断面を切る・動かす・解除する（null）。画面の部品・ViewState・描き直しまでそろえる */
+function setSection(next: Section | null) {
+  section = next ? { axis: next.axis, at: roundAt(next.at) } : null;
+  if (section) {
+    sectionAxis = section.axis;
+  }
+  syncSectionUi();
+  updateClipPlanes();
+  keepDrawing(); // 影・陰りの描き直しが落ち着くのを撮影が待つ
+  scheduleViewSave();
+}
+
+/** section の op。at が null なら解除（axis は見ない）。それ以外は axis（x / y / z）と at（有限の数）が要る */
+function applySectionOp(op: { axis?: unknown; at?: unknown }) {
+  if (op.at === null) {
+    setSection(null);
+    return;
+  }
+  if (op.axis !== 'x' && op.axis !== 'y' && op.axis !== 'z') {
+    throw new Error("section: axis は 'x'・'y'・'z' のどれかで指定してください");
+  }
+  if (typeof op.at !== 'number' || !Number.isFinite(op.at)) {
+    throw new Error('section: at は数（mm）か null（解除）で指定してください');
+  }
+  setSection({ axis: op.axis, at: op.at });
+}
+
+for (const b of ui.sectionAxes) {
+  b.addEventListener('click', () => {
+    const axis = b.dataset.axis as Section['axis'];
+    if (section?.axis === axis) {
+      return;
+    }
+    sectionAxis = axis; // 範囲を新しい軸のものに取り直してから、その真ん中で切り始める
+    section = null;
+    syncSectionUi();
+    setSection({ axis, at: Number(ui.sectionAt.value) });
+  });
+}
+ui.sectionAt.addEventListener('input', () => setSection({ axis: sectionAxis, at: Number(ui.sectionAt.value) }));
+ui.sectionOff.addEventListener('click', () => setSection(null));
+
+// ---- 前の版（git の前の版を半透明の赤、今の版を半透明の緑で重ねる）----
+// 前の版は今のファイルと同じ形式の読み込み（STL・3MF は parseModel、glTF は loadGltf）で形にし、今の版と同じ置き方
+// （STL・3MF は axesOrigin ぶん動かす、glTF は root を axesOrigin に置く）で content の子のグループ（userData.ghost）に入れる。
+// 今の版の model・gltfModel・palette・layers・ViewState・外接箱には触らない。当たり判定・計測・印は isPickable が外す。
+// 前の版のメッシュは castShadow しない。全体表示・断面の範囲は model / g.root だけから測る。部品の一覧は今の版の物だけ（前の版には効かない）。
+// 今の版の材質は重ねている間だけ緑に差し替える（applyGhostLook。applyLook のたびに当て直すので、プリセットを切り替えても破綻しない）
+
+/** 重ねている間、今の版の材質を半透明の緑にする。重ねていなければ何もしない */
+function applyGhostLook() {
+  if (!ghost) {
+    return;
+  }
+  const m = modelMat;
+  const shaderChanges = m.vertexColors || !m.transparent || m.transmission > 0;
+  m.vertexColors = false;
+  m.color.set(GHOST_CUR_COLOR);
+  m.sheenColor.set(GHOST_CUR_COLOR);
+  m.attenuationColor.set(GHOST_CUR_COLOR);
+  m.transmission = 0;
+  m.transparent = true;
+  m.opacity = GHOST_OPACITY;
+  m.depthWrite = false;
+  if (shaderChanges) {
+    m.needsUpdate = true;
+  }
+  if (gltfModel) {
+    for (const mesh of gltfModel.meshes) {
+      mesh.material = ghostCurMat;
+    }
+  }
+}
+
+/** 「前の版」ボタンの見た目（押された・押せるか）を合わせる */
+function updateGhostUi() {
+  ui.ghostBtn.disabled = !hasModel;
+  ui.ghostBtn.classList.toggle('active', ghost !== null || ghostRequesting);
+  ui.ghostBtn.title = ghost
+    ? `前の版（${ghost.ref}）を赤、今の版を緑で重ねている。押すと消す`
+    : ghostRequesting
+      ? '前の版を取っています。押すとやめる'
+      : 'git の前の版（HEAD）を半透明の赤、今の版を半透明の緑で重ねて、変わった所を見る。もう一度押すと消す';
+}
+
+/** 前の版の理由の表示だけ消す（ほかのエラー表示は消さない） */
+function clearGhostMessage() {
+  if (ui.message.textContent?.startsWith(GHOST_ERROR_PREFIX)) {
+    ui.message.textContent = '';
+  }
+}
+
+/** 前の版を消して今の版の材質を戻す。取得中・解析中のものも捨てる。relook が false なら、呼び出し側が後で applyLook する */
+function clearGhost(relook = true, keepRequest = false) {
+  ghostSeq++;
+  if (!keepRequest) {
+    ghostRequesting = false; // keepRequest は showGhost が付け替えるとき（ボタンで頼んだ返事を待っている状態は残す）
+  }
+  const g = ghost;
+  ghost = null;
+  if (g) {
+    g.group.removeFromParent();
+    if (g.gltf) {
+      disposeGltf(g.gltf);
+    } else {
+      g.group.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+    }
+    // 今の版の本体の材質。applyMaterial が戻さない項目（透明・不透明度・深度書き込み）を元に戻す
+    modelMat.transparent = false;
+    modelMat.opacity = 1;
+    modelMat.depthWrite = true;
+    modelMat.needsUpdate = true;
+    if (relook) {
+      applyLook(); // glTF のメッシュの材質もここで元に戻る（applyGltfMaterials）
+    }
+    keepDrawing();
+    requestRaster();
+  }
+  clearGhostMessage();
+  updateGhostUi();
+}
+
+/**
+ * 前のバイト列を形にして重ねる。重ね終えたら true。解析中に消された・読み込みが走った（追い越された）ときは false。
+ * 読めないときは例外
+ */
+async function showGhost(data: Uint8Array, ref: string): Promise<boolean> {
+  if (!hasModel) {
+    throw new Error('モデルを読み込めていません');
+  }
+  if (cad) {
+    throw new Error('STEP / IGES には前の版を重ねられません');
+  }
+  clearGhost(false, true);
+  const seq = ++ghostSeq;
+  const group = new THREE.Group();
+  group.userData.ghost = true;
+  let gltf: GltfModel | null = null;
+  try {
+    if (isGltf) {
+      gltf = await loadGltf(data, undefined);
+      if (seq !== ghostSeq) {
+        disposeGltf(gltf);
+        return false;
+      }
+      gltf.root.position.set(...axesOrigin); // 今の版と同じ置き方（loadGltfModel の g.root.position と同じ）
+      for (const mesh of gltf.meshes) {
+        mesh.material = ghostPrevMat;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+      }
+      group.add(gltf.root);
+    } else {
+      await nextFrame(); // 解析中の表示を出してから固まる
+      if (seq !== ghostSeq) {
+        return false;
+      }
+      const parsed = parseModel(data, config.creaseAngle);
+      if (seq !== ghostSeq) {
+        return false;
+      }
+      const geom = fromGeomData(parsed.geom);
+      geom.translate(axesOrigin[0], axesOrigin[1], axesOrigin[2]); // 今の版と同じ動かし方（loadModel の shift）
+      const mesh = new THREE.Mesh(geom, ghostPrevMat);
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      group.add(mesh);
+    }
+  } catch (err) {
+    if (gltf) {
+      disposeGltf(gltf);
+    }
+    throw err;
+  }
+  content.add(group);
+  ghost = { group, gltf, ref };
+  ghostRequesting = false;
+  clearGhostMessage();
+  applyLook(); // 今の版の材質を緑にする
+  updateGhostUi();
+  keepDrawing(); // 撮影が落ち着きを待つ
+  requestRaster();
+  log(`前の版を重ねた: ${ref}（${data.byteLength} バイト）`);
+  return true;
+}
+
+/** 前の版を重ねられなかった理由を画面とログに出す */
+function showGhostError(text: string) {
+  ui.message.textContent = `${GHOST_ERROR_PREFIX}${text}`;
+  log(ui.message.textContent);
+}
+
+ui.ghostBtn.addEventListener('click', () => {
+  if (ghost || ghostRequesting) {
+    clearGhost();
+    return;
+  }
+  ghostSeq++;
+  ghostToken++;
+  ghostRequesting = true;
+  clearGhostMessage();
+  updateGhostUi();
+  vscode.postMessage({ type: 'ghostRequest', ref: GHOST_REF });
+});
+
+/** 拡張から前の版のバイト列が届いた（ボタンで頼んだもの） */
+async function onGhostData(msg: { ref?: unknown; ok?: unknown; data?: unknown; error?: unknown }) {
+  if (!ghostRequesting || msg.ref !== GHOST_REF) {
+    return; // 頼んでいない・やめた・古い返事
+  }
+  if (!msg.ok) {
+    ghostRequesting = false;
+    updateGhostUi();
+    showGhostError(typeof msg.error === 'string' && msg.error ? msg.error : '前の版を取れませんでした');
+    return;
+  }
+  const token = ghostToken; // 待つ間に押し直されたら、古い方の後始末で新しい頼みを巻き込まない
+  try {
+    await showGhost(toBytes(msg.data), GHOST_REF);
+  } catch (err) {
+    showGhostError(err instanceof Error ? err.message : String(err));
+  } finally {
+    if (token === ghostToken) {
+      ghostRequesting = false;
+      updateGhostUi();
+    }
+  }
+}
+
 ui.measureBtn.addEventListener('click', () => measure.setActive(!measure.active));
 ui.measureClear.addEventListener('click', () => measure.clear());
 ui.openKicad.addEventListener('click', () => vscode.postMessage({ type: 'openInKicad' }));
 ui.kicadDownload.addEventListener('click', () => vscode.postMessage({ type: 'openKicadDownload' }));
+
+// ---- 指示モード（道具の帯・一覧は pointUi.ts。ここは切り替えの規則・キー・回転との取り合い・保存・送信）----
+/** 道具を選ぶ。同じ道具をもう一度なら見るモードに戻る。計測とは同時に使わない（計測の線は残る） */
+function pickTool(tool: Tool) {
+  if (marks.tool === tool) {
+    marks.setTool('none');
+    return;
+  }
+  if (measure.active) {
+    measure.setActive(false);
+  }
+  marks.setTool(tool);
+}
+
+pointUi = createPointUi({
+  marks,
+  toolbar: ui.panel,
+  buttonAfter: ui.measureClear,
+  claudeMarks: () => claudeMarkList,
+  getMemo: () => pointMemo,
+  setMemo: (memo) => {
+    pointMemo = memo;
+    scheduleViewSave();
+  },
+  onPickTool: pickTool,
+  onSend: () => void sendMarksToClaude(),
+  onOpenChange: (open) => {
+    if (!open) {
+      marks.setTool('none'); // 帯を閉じたら見るモードへ（描いたものは残る）
+    }
+    scheduleViewSave();
+  },
+});
+
+/** 入力欄に文字を打っているか（そのときはキーを横取りしない） */
+function isTyping(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement
+    || target instanceof HTMLTextAreaElement
+    || (target instanceof HTMLElement && target.isContentEditable);
+}
+
 window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement) {
+  if (isTyping(e.target)) {
+    return;
+  }
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && !e.altKey && (e.key === 'z' || e.key === 'Z')) {
+    // 取り消し・やり直し（指示を開いているときだけ。閉じているときは今までどおり何もしない）
+    if (pointUi?.open) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        marks.redo();
+      } else {
+        marks.undo();
+      }
+    }
+    return;
+  }
+  if (!IS_MAC && e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === 'y' || e.key === 'Y')) {
+    // Mac 以外ではやり直しは Ctrl+Y でも効く
+    if (pointUi?.open) {
+      e.preventDefault();
+      marks.redo();
+    }
     return;
   }
   if (e.key === 'f' || e.key === 'F') {
     fitView();
   } else if (e.key === 'm' || e.key === 'M') {
     measure.setActive(!measure.active);
+  } else if ((e.key === 'd' || e.key === 'D') && !mod && !e.altKey) {
+    // 押しっぱなしの繰り返し（repeat）では切り替えない。モデルが無い間は効かせない
+    if (!e.repeat && hasModel) {
+      pointUi?.setOpen(true);
+      pickTool('pen');
+    }
   } else if (e.key === 'Escape') {
+    // 描きかけの線・入力中の文字をやめたらそこで終わり。道具を選んでいれば見るモードへ。
+    // 描く道具を選んでいる間の Esc は、計測の線を消さない
+    if (marks.cancel()) {
+      return;
+    }
+    if (marks.tool !== 'none') {
+      marks.setTool('none');
+      return;
+    }
     measure.cancel();
   }
 });
+
+// 回転との取り合い: 描くモード（ペン・消しゴム）の左ドラッグは描く操作に譲り、TrackballControls の回転を止める。
+// Option を押している・左ボタン以外・描くモードでないときは回転のまま。右ドラッグ（パン）・ホイール（ズーム）は変えない。
+// キャプチャの段で受けるので、controls のリスナーより先に効く（登録順に頼らない）。
+// ドラッグの途中で切り替わると Trackball の内部の前回位置が古いまま動いて視点が飛ぶので、ボタンを押した時点の値をドラッグの間は変えず、
+// 離したとき（押したポインタの pointerup / pointercancel）に必ず戻す＝回転が止まったままにならない。
+// 別のポインタの up では戻さない（押した pointerId を覚える）
+let noRotatePointer: number | null = null; // 回転を止めて始めたドラッグのポインタ（止めていなければ null）
+let dragWasDrawing = false;                // 直近のドラッグが回転を止めて始めたものか（TrackballControls の end で保存を飛ばす）
+canvas.addEventListener('pointerdown', (e) => {
+  // 入力欄（全体への指示の欄など）にフォーカスが残っていると、描くモードでは Marks が preventDefault してフォーカスが移らず、
+  // isTyping で ⌘Z・Esc・D が効かなくなる。3D の枠を押したら外す（Marks の文字の入力欄は blur で確定する設計なので、同じ流れで確定する）
+  if (isTyping(document.activeElement)) {
+    (document.activeElement as HTMLElement).blur();
+  }
+  controls.noRotate = marks.drawing && !e.altKey && e.button === 0;
+  noRotatePointer = controls.noRotate ? e.pointerId : null;
+  dragWasDrawing = controls.noRotate;
+}, true);
+const restoreRotate = (e: PointerEvent) => {
+  if (noRotatePointer !== null && e.pointerId !== noRotatePointer) {
+    return;
+  }
+  controls.noRotate = false;
+  noRotatePointer = null;
+};
+window.addEventListener('pointerup', restoreRotate, true);
+window.addEventListener('pointercancel', restoreRotate, true);
+
+// ---- カメラ・部品の CAD への変換（「Claude に送る」と、後の波の get・camera の op で使う）----
+/** ワールド座標の点 → ファイルの CAD の軸・mm。content にはモデルを浮かせる上下の移動（lift）が掛かっているので、ローカルに直してから */
+function worldPointToCad(p: THREE.Vector3): Vec3 {
+  content.updateMatrixWorld(true);
+  return toCad(content.worldToLocal(p.clone()).toArray(), isGltf ? 'gltf' : 'file', axesOrigin);
+}
+
+/** ワールドの向き（点でなく方向）→ CAD の軸の向き。移動量 origin は掛けない。長さは 1 にそろえる */
+function worldDirToCad(d: THREE.Vector3): Vec3 {
+  content.updateMatrixWorld(true);
+  const inv = content.matrixWorld.clone().invert();
+  const local = d.clone().transformDirection(inv); // 平行移動を無視して正規化する
+  return dirToCad(local.toArray(), isGltf ? 'gltf' : 'file');
+}
+
+/** いまの視点を CAD の軸で。up は画面の上向きの実際の向き（Trackball が回した camera.up ではなく、向きから出す） */
+function cameraToCad(): { pos: Vec3; target: Vec3; up: Vec3 } {
+  camera.updateMatrixWorld(true);
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.getWorldQuaternion(new THREE.Quaternion()));
+  return {
+    pos: worldPointToCad(camera.getWorldPosition(new THREE.Vector3())),
+    target: worldPointToCad(controls.target),
+    up: worldDirToCad(up),
+  };
+}
+
+/** 部品パネルの部品の表示（部品パネルの無いファイルは空の配列）*/
+function partStates(): { name: string; visible: boolean }[] {
+  return (layerItems() ?? []).map((l) => ({ name: l.label, visible: !isLayerHidden(l.key) }));
+}
+
+// ---- 「Claude に送る」----
+let sendingMarks = false;
+let sendTimer: ReturnType<typeof setTimeout> | undefined;
+let sendSeq = 0; // 送るたびに振る連番。拡張が返事にそのまま返し、最後に送ったものの返事だけ受ける
+
+async function sendMarksToClaude() {
+  if (sendingMarks) {
+    return;
+  }
+  sendingMarks = true;
+  pointUi?.setSending(true);
+  try {
+    if (!hasModel) {
+      throw new Error('モデルを読み込めていません');
+    }
+    if (contextLost || renderer.getContext().isContextLost()) {
+      throw new Error('GPU の描画が途切れています');
+    }
+    const seq = ++sendSeq;
+    await waitSettled();
+    await marks.settle(); // 離した直後の線（モデルの上の点に直している最中）が済むまで待つ
+    marks.draw(); // 撮影の絵と画面の印をそろえる
+    // 値は撮る直前にそろえて取る（撮影を待つ間に視点や描き込みが変わっても、画像と食い違わない）
+    const cam = cameraToCad();
+    const parts = partStates();
+    const userMarks = marks.getUserMarks(); // 描き込みが 1 つも無くても送れる（視点と画像だけ渡す使い方がある）
+    const memo = pointMemo;
+    const sec = section ? { axis: section.axis, at: section.at } : null;
+    const png = await marks.capture();
+    vscode.postMessage({ type: 'sendMarks', seq, png, camera: cam, parts, marks: userMarks, memo, section: sec });
+    // 返事（sendMarksResult）が来ないままなら、ボタンを押せるように戻す
+    clearTimeout(sendTimer);
+    sendTimer = setTimeout(() => finishSend(false, '返事がありません（拡張が応答しませんでした）'), SEND_RESULT_TIMEOUT_MS);
+  } catch (err) {
+    finishSend(false, err instanceof Error ? err.message : String(err));
+  }
+}
+
+function finishSend(ok: boolean, text: string) {
+  log(`「Claude に送る」${ok ? '成功' : '失敗'}: ${text.replace(/\n/g, ' ')}`);
+  clearTimeout(sendTimer);
+  sendingMarks = false;
+  pointUi?.setSending(false);
+  pointUi?.showResult(ok, text);
+}
 
 // ---- 描画ループ（変化があったフレームだけ描く）----
 let rasterDirty = true;
@@ -938,11 +1632,46 @@ function saveViewNow() {
     up: camera.up.toArray(),
     segments: measure.getSegments(),
     bytes: lastData?.byteLength ?? 0,
+    marks: userMarksSnapshot,
+    pointMemo,
+    pointOpen: pointUi?.open ?? false,
+    section,
   };
   vscode.setState(state);
 }
-// ドラッグを離したらすぐ覚える（直後にタブを切り替えても最後の視点が残るように）
-controls.addEventListener('end', saveViewNow);
+// ドラッグを離したらすぐ覚える（直後にタブを切り替えても最後の視点が残るように）。
+// 回転を止めて始めたドラッグ（描くモードの左ドラッグ）は視点が動いておらず、描き込みの保存は Marks の onChange が受け持つので飛ばす
+controls.addEventListener('end', () => {
+  const skip = dragWasDrawing;
+  dragWasDrawing = false;
+  if (!skip) {
+    saveViewNow();
+  }
+});
+
+/** 覚えておいた描き込み・全体への指示・帯の開閉に戻す。計測の線と違い、ファイルの長さが変わっていても捨てない */
+function restorePointing(s: Partial<ViewState> | undefined) {
+  if (!s) {
+    return;
+  }
+  if (Array.isArray(s.marks) && s.marks.length > 0) {
+    marks.setUserMarks(s.marks); // 形の検査は Marks 側（壊れた要素は捨てる）
+    userMarksSnapshot = marks.getUserMarks(); // onChange が呼ばれるかに頼らず、覚える写しも取り直す
+  }
+  if (typeof s.pointMemo === 'string') {
+    pointMemo = s.pointMemo;
+  }
+  if (s.pointOpen) {
+    pointUi?.setOpen(true);
+  }
+  // 断面も描き込みと同じ扱いで戻す（ファイルの長さが変わっても捨てない）。壊れた値は無視する
+  const sec = s.section;
+  if (sec && typeof sec === 'object' && (sec.axis === 'x' || sec.axis === 'y' || sec.axis === 'z')
+    && typeof sec.at === 'number' && Number.isFinite(sec.at)) {
+    setSection({ axis: sec.axis, at: sec.at });
+  }
+  pointUi?.syncMemo();
+}
 
 /** 覚えておいた視点と計測に戻す。形が壊れていれば false（呼び出し側で全体表示にする）*/
 function restoreView(s: Partial<ViewState> | undefined): boolean {
@@ -1003,6 +1732,7 @@ canvas.addEventListener('webglcontextrestored', () => {
   if (ui.message.textContent === CONTEXT_LOST_MESSAGE) {
     ui.message.textContent = ''; // ほかのエラー表示は消さない
   }
+  keepDrawing(); // 影・陰りの描画先が作り直されるので、撮影が待つ「落ち着いたか」の数え直し
   requestRaster();
 });
 
@@ -1033,6 +1763,7 @@ function frame() {
     composer.render();
     lastRasterAt = now;
     rasterDirty = false;
+    settledFrames++;
     if (probeReason) {
       const reason = probeReason;
       probeReason = null;
@@ -1041,6 +1772,7 @@ function frame() {
   }
   if (measureDirty) {
     measure.draw();
+    marks.draw();
     measureDirty = false;
   }
 }
@@ -1062,8 +1794,24 @@ let lastRasterAt = performance.now();
 // 変化があったときだけ描く作りだとそのまま背景だけの画面が残るため
 const KEEP_DRAWING_MS = 2000;
 let keepDrawingUntil = 0;
+let settledFrames = 0; // keepDrawing のあとに描画ループが描いた回数（撮影が「落ち着いたか」を見る。waitSettled）
 function keepDrawing() {
   keepDrawingUntil = performance.now() + KEEP_DRAWING_MS;
+  settledFrames = 0;
+}
+
+/**
+ * 撮影の前に、読み込み・表示・大きさの変化の直後の描画が落ち着くのを待つ（試作で分かった F3）。
+ * 開いた直後・表に出した直後は、影の深度（キーライトの影の描画先）と GTAO の描画先が作り直されたばかりで、
+ * 最初の 1 枚は面に黒い模様が出ることがある。描画ループは keepDrawing の間は毎フレーム描き直すので、
+ * その数フレームが済むのを待ってから撮る。表に出ていない webview は requestAnimationFrame が止まり数えが進まないので、
+ * 時間切れ（SETTLE_MAX_WAIT_MS）でそのまま撮る（撮る直前の renderNow が続けて描く）
+ */
+async function waitSettled() {
+  const limit = performance.now() + SETTLE_MAX_WAIT_MS;
+  while (settledFrames < SETTLE_FRAMES && performance.now() < limit) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 function requestProbe(reason: ProbeReason) {
@@ -1458,6 +2206,252 @@ function setStatus(message: string, expectedMs?: number) {
   statusTimer = setInterval(tick, 250);
 }
 
+// ---- Claude からの操作（point）----
+// 約束: { type: 'point', id, ops, claudeMarks, deadline? } を受け、id があれば ops を順に実行して pointResult を 1 回返す。
+// 読み込み（load / reload の解析）が 1 つでも続いている間と、最初の読み込みが終わるまでは溜める。
+// 印（claudeMarks）の置き換えも、同じ順番待ちの中で行う（id が空の同期も）
+interface PointMsg {
+  id: string; ops: { op: string }[]; claudeMarks?: ClaudeMark[]; deadline?: number;
+  ghost?: { ref: string; ok: boolean; data?: unknown; error?: string }; // ghost の op があるとき拡張が添える前の版
+}
+let firstLoadSettled = false; // 最初の読み込みが（成功・失敗とも）終わったか
+let loadsInFlight = 0;        // 解析中の読み込みの数（追い越された読み込みも終わるまで数える）
+let loggedSyncMarks = -1;     // 最後にログへ書いた同期の印の数（ready のたびに届くので同じ数は書かない）
+const pointQueue: PointMsg[] = [];
+let pointChain: Promise<void> = Promise.resolve();
+
+/** 溜めた命令を、読み込みが落ち着いていれば届いた順に流す */
+function flushPoints() {
+  if (!firstLoadSettled || loadsInFlight > 0) {
+    return;
+  }
+  for (const m of pointQueue.splice(0)) {
+    runPoint(m);
+  }
+}
+
+/** 形が来ない経路（error・kicadMissing・読み込み前の例外）。拡張へ loaded（ok:false）を送り、溜めた命令を流す */
+function settleFirstLoad() {
+  firstLoadSettled = true;
+  vscode.postMessage({ type: 'loaded', ok: false, bytes: lastData?.byteLength ?? 0 });
+  flushPoints();
+}
+
+function receivePoint(msg: PointMsg) {
+  const names = (Array.isArray(msg.ops) ? msg.ops : []).map((o) => o?.op).join(',');
+  const count = Array.isArray(msg.claudeMarks) ? msg.claudeMarks.length : 0;
+  const waiting = !firstLoadSettled || loadsInFlight > 0;
+  if (msg.id) {
+    log(`point を受けた: ${msg.id}・ops ${names || '（なし）'}・印 ${count} 個${waiting ? '（読み込み待ち）' : ''}`);
+  } else {
+    if (count !== loggedSyncMarks) {
+      log(`point を受けた: （同期）・印 ${count} 個${waiting ? '（読み込み待ち）' : ''}`);
+    }
+    loggedSyncMarks = count;
+  }
+  if (waiting) {
+    pointQueue.push(msg);
+  } else {
+    runPoint(msg);
+  }
+}
+
+/** 順番を守って実行する（撮影の await の間に次の point が割り込まないように）*/
+function runPoint(msg: PointMsg) {
+  pointChain = pointChain.then(() => execPoint(msg)).catch((err) => log(`point の実行で例外: ${err}`));
+}
+
+interface CameraOp { target: Vec3; dir: Vec3; up?: Vec3; dist?: number }
+interface PartsOp { hide?: string[]; show?: string[]; only?: string[] }
+
+/** camera の op。target・dir・up は CAD の軸。dist を省けば今のカメラ〜注視点の距離を保つ。視点の復元・全体表示と同じ手順で反映する */
+function applyCameraOp(op: CameraOp) {
+  if (!isVec3(op.target) || !isVec3(op.dir)) {
+    throw new Error('camera: target と dir は数 3 つの配列で指定してください');
+  }
+  if (op.up !== undefined && !isVec3(op.up)) {
+    throw new Error('camera: up は数 3 つの配列で指定してください');
+  }
+  if (op.dist !== undefined && !(typeof op.dist === 'number' && Number.isFinite(op.dist) && op.dist > 0)) {
+    throw new Error('camera: dist は正の数で指定してください');
+  }
+  const kind = isGltf ? 'gltf' : 'file';
+  content.updateMatrixWorld(true);
+  const toWorldDir = (cad: Vec3) =>
+    new THREE.Vector3(...dirFromCad(cad, kind)).transformDirection(content.matrixWorld); // 正規化つき
+  const dir = new THREE.Vector3(...dirFromCad(op.dir, kind));
+  if (dir.lengthSq() < 1e-12) {
+    throw new Error('camera: dir の長さが 0 です');
+  }
+  const wdir = toWorldDir(op.dir);
+  // up を省いたら CAD の +Z。dir が Z にほぼ平行なら +Y。指定した up が dir と平行でも同じく逃がす
+  let upCad: Vec3 = op.up && Math.hypot(...op.up) > 1e-9 ? op.up : [0, 0, 1];
+  let wup = toWorldDir(upCad);
+  if (Math.abs(wup.dot(wdir)) > 0.999) {
+    // 平行の判定は正規化した値で（長さが 1 でない up でも同じ判定になる）
+    upCad = Math.abs(upCad[2]) / Math.hypot(...upCad) > 0.999 ? [0, 1, 0] : [0, 0, 1];
+    wup = toWorldDir(upCad);
+    if (Math.abs(wup.dot(wdir)) > 0.999) {
+      wup = toWorldDir([1, 0, 0]);
+    }
+  }
+  const target = content.localToWorld(new THREE.Vector3(...fromCad(op.target, kind, axesOrigin)));
+  let dist = op.dist ?? camera.position.distanceTo(controls.target);
+  // near/far の外では何も写らないので、モデルの外接球の半径に対する範囲に丸める（丸めたらログに書く）
+  const lo = radius * CAMERA_DIST_MIN_RATIO;
+  const hi = radius * CAMERA_DIST_MAX_RATIO;
+  if (dist < lo || dist > hi) {
+    const clamped = Math.min(Math.max(dist, lo), hi);
+    log(`camera の dist を丸めた: ${Number(dist.toPrecision(5))} → ${Number(clamped.toPrecision(5))}（外接球の半径 ${Number(radius.toPrecision(4))} の ${CAMERA_DIST_MIN_RATIO}〜${CAMERA_DIST_MAX_RATIO} 倍）`);
+    dist = clamped;
+  }
+  camera.position.copy(target).addScaledVector(wdir, dist);
+  camera.up.copy(wup);
+  controls.target.copy(target);
+  controls.update();
+  onCameraChange(); // 霧・カメラの光・視点の保存（fitView・restoreView と同じ）
+  keepDrawing();    // 動かした後の絵が落ち着くのを撮影が待つ
+}
+
+/** parts の op。only → hide → show の順。名前は部品パネルの部品名と完全一致。パネルのチェックの見た目・look・影も手で切り替えたときと同じに追従する */
+function applyPartsOp(op: PartsOp) {
+  const items = layerItems();
+  if (!items) {
+    throw new Error('parts: このファイルには切り替えられる部品がありません（STL など。部品が 2 つ以上ある glTF・GLB、STEP、基板が対象です）');
+  }
+  const names = items.map((l) => l.label);
+  const list = (v: unknown, field: string): string[] | undefined => {
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || !v.every((s) => typeof s === 'string')) {
+      throw new Error(`parts: ${field} は部品名の配列で指定してください`);
+    }
+    return v;
+  };
+  const only = list(op.only, 'only');
+  if (only && only.length === 0) {
+    throw new Error('parts: only が空の配列です（全部の部品が隠れてしまいます）。表示したい部品名を入れてください');
+  }
+  const hide = list(op.hide, 'hide');
+  const show = list(op.show, 'show');
+  // 先に全部の名前を確かめる（途中まで当てて失敗、にしない）
+  for (const name of [...(only ?? []), ...(hide ?? []), ...(show ?? [])]) {
+    if (!names.includes(name)) {
+      throw new Error(`parts: 部品「${name}」はありません。ある部品: ${names.join('、')}`);
+    }
+  }
+  const hidden = new Set(look.hiddenLayers ?? []);
+  const keysOf = (labels: string[]) => items.filter((l) => labels.includes(l.label)).map((l) => l.key);
+  if (only) {
+    const keep = new Set(keysOf(only));
+    for (const l of items) {
+      if (keep.has(l.key)) hidden.delete(l.key);
+      else hidden.add(l.key);
+    }
+  }
+  for (const k of keysOf(hide ?? [])) hidden.add(k);
+  for (const k of keysOf(show ?? [])) hidden.delete(k);
+  setLook({ hiddenLayers: [...hidden] });
+  syncLayerChecks(hidden);
+  applyLayerVisibility();
+  // 隠した部品は ViewState ではなく look（setLook が拡張に送って覚える）に入るので、scheduleViewSave は要らない
+  keepDrawing(); // 影・陰りの描き直しが落ち着くのを撮影が待つ
+}
+
+async function execPoint(msg: PointMsg) {
+  // 印の置き換えは順番待ちの中で行う（前の命令の撮影に後の命令の印が写らないように）。期限には関係なく入れる
+  // 壊れた要素（null など）は一覧・描画に渡さない
+  claudeMarkList = Array.isArray(msg.claudeMarks) ? msg.claudeMarks.filter((m) => m && typeof m === 'object') : [];
+  marks.setClaudeMarks(claudeMarkList);
+  pointUi?.refresh(); // 一覧の「Claude の印」
+  requestMeasureDraw();
+  if (!msg.id) {
+    return; // 印の同期だけ。返事は送らない
+  }
+  if (typeof msg.deadline === 'number' && Date.now() > msg.deadline) {
+    log(`point を捨てた（期限切れ）: ${msg.id}`);
+    return;
+  }
+  const result: {
+    type: 'pointResult'; id: string; ok: boolean; error?: string; png?: Uint8Array;
+    camera?: { pos: Vec3; target: Vec3; up: Vec3 }; parts?: { name: string; visible: boolean }[];
+    marks?: UserMark[]; memo?: string; section?: Section | null;
+  } = {
+    type: 'pointResult', id: msg.id, ok: true,
+  };
+  try {
+    if (!hasModel) {
+      throw new Error('モデルを読み込めていません');
+    }
+    // 書いた順に実行し、失敗したらそこで止める（それまでの op は当てたまま）
+    for (const op of Array.isArray(msg.ops) ? msg.ops : []) {
+      switch (op.op) {
+        case 'marks':
+          break; // 拡張が畳み込み済み（claudeMarks に入っている）
+        case 'camera':
+          applyCameraOp(op as unknown as CameraOp);
+          break;
+        case 'fit':
+          fitView();
+          keepDrawing(); // 動かした後の絵が落ち着くのを撮影が待つ
+          break;
+        case 'parts':
+          applyPartsOp(op as unknown as PartsOp);
+          break;
+        case 'get':
+          await marks.settle(); // 離した直後の線がモデルの上の点に直るのを待つ
+          result.camera = cameraToCad();
+          result.parts = partStates();
+          result.marks = marks.getUserMarks();
+          result.memo = pointMemo;
+          result.section = section ? { axis: section.axis, at: section.at } : null;
+          break;
+        case 'section':
+          applySectionOp(op as unknown as { axis?: unknown; at?: unknown });
+          break;
+        case 'ghost': {
+          const ref = (op as unknown as { ref?: unknown }).ref;
+          if (ref === null) {
+            clearGhost(); // 解除（拡張は ghost を添えない）
+            break;
+          }
+          if (typeof ref !== 'string' || !ref) {
+            throw new Error('ghost: ref は版の名前（文字列）か null（解除）で指定してください');
+          }
+          const g = msg.ghost;
+          if (!g || g.ref !== ref) {
+            throw new Error('ghost: 前の版のデータが届いていません');
+          }
+          if (!g.ok) {
+            throw new Error(`ghost: ${g.error ?? '前の版を取れませんでした'}`);
+          }
+          if (!(await showGhost(toBytes(g.data), ref))) {
+            throw new Error('ghost: 重ねている間にファイルが読み直された（または消された）ので重ねられませんでした');
+          }
+          break;
+        }
+        case 'face':
+          break; // 拡張が face の印にして claudeMarks に入れて届ける。上で当て直し済みなので、ここでは何もしない
+        case 'screenshot':
+          if (contextLost || renderer.getContext().isContextLost()) {
+            throw new Error('GPU の描画が途切れています');
+          }
+          await waitSettled(); // 開いた直後・表に出した直後の描画が落ち着いてから撮る（F3）
+          await marks.settle(); // 離した直後の線がモデルの上の点に直るのを待つ（撮影に線が写るように）
+          marks.draw(); // 撮影の絵と画面の印をそろえる
+          result.png = await marks.capture();
+          break;
+        default:
+          throw new Error(`未対応の op: ${op.op}`);
+      }
+    }
+  } catch (err) {
+    result.ok = false;
+    result.error = err instanceof Error ? err.message : String(err);
+  }
+  log(`point の結果: ${msg.id} ${result.ok ? 'ok' : `失敗（${result.error}）`}${result.png ? `・PNG ${result.png.byteLength} バイト` : ''}`);
+  vscode.postMessage(result);
+}
+
 /** load / reload を受け取った。最初の load で、裏から戻ったときの視点と計測があれば戻す */
 let pendingRestore: Partial<ViewState> | null = null;
 async function handleLoad(msg: {
@@ -1472,6 +2466,22 @@ async function handleLoad(msg: {
     log('最初の load より前の reload を捨てた');
     return; // 最初の load より前に届いた再読込は捨てる（すぐ後に load が来る）
   }
+  try {
+    await handleLoadBody(msg);
+  } catch (err) {
+    // loadLastData に入る前の例外。溜めた命令を流し（モデルが無ければ ok:false で返る）、拡張へ失敗を知らせる
+    log(`${msg.type} の処理で例外: ${err}`);
+    loadedOwed = false;
+    settleFirstLoad();
+  }
+}
+
+async function handleLoadBody(msg: {
+  type: 'load' | 'reload';
+  data: unknown;
+  resources?: Record<string, unknown>;
+  missing?: string[];
+}) {
   lastData = toBytes(msg.data);
   lastResources = msg.resources
     ? Object.fromEntries(Object.entries(msg.resources).map(([k, v]) => [k, toBytes(v)]))
@@ -1487,6 +2497,7 @@ async function handleLoad(msg: {
     measure.clear(); // 別のファイルの計測は意味が無い（再読込では形を直しながら測り直せるよう残す）
   }
   // 再読込では視点を保つ（形を直しながら同じ角度で見比べられるように）
+  loadedOwed = true;
   await loadLastData(msg.type === 'load' || !hasModel);
 }
 
@@ -1494,24 +2505,43 @@ async function handleLoad(msg: {
  * lastData を解析して画面に置き、最初の読み込みなら覚えておいた視点を戻して、描画を確かめる。
  * 設定の変更で解析し直すときもここを通す（最初の読み込みを追い越したときに、視点を戻す・全体表示する役を引き継ぐため）
  */
+let loadedOwed = false; // load / reload の loaded をまだ送っていない（設定の変更の解析が追い越したときは、そちらが送る）
 async function loadLastData(wantFit: boolean) {
   if (!lastData) {
     return;
   }
-  const result = await tryLoad(lastData, !pendingRestore && wantFit);
-  if (result === 'superseded') {
-    return; // 追い越した方が視点を戻し、描画を確かめる
-  }
-  if (pendingRestore) {
-    const saved = pendingRestore;
-    pendingRestore = null;
-    const restored = hasModel && restoreView(saved);
-    log(restored ? `視点を戻した: カメラ ${saved.camera?.join(',')} 注視点 ${saved.target?.join(',')}` : '視点を戻せず全体表示にした');
-    if (hasModel && !restored) {
-      fitView();
+  const bytes = lastData.byteLength;
+  loadsInFlight++;
+  try {
+    const result = await tryLoad(lastData, !pendingRestore && wantFit);
+    if (result === 'superseded') {
+      return; // 追い越した方が視点を戻し、描画を確かめ、loaded を送る
     }
+    if (pendingRestore) {
+      const saved = pendingRestore;
+      pendingRestore = null;
+      // 描き込み・全体への指示・帯の開閉は、読み込みが失敗してモデルが無くても 1 回だけ戻す
+      // （戻さないと、あとの読み込みが成功したときの保存で描き込みが空で上書きされる）。視点と計測は今までどおりモデルがあるときだけ
+      restorePointing(saved);
+      const restored = hasModel && restoreView(saved);
+      log(restored ? `視点を戻した: カメラ ${saved.camera?.join(',')} 注視点 ${saved.target?.join(',')}` : '視点を戻せず全体表示にした');
+      if (hasModel && !restored) {
+        fitView();
+      }
+    }
+    if (result === 'done') {
+      marks.modelChanged(); // 面の塗りを新しい形に拾い直す（復元した描き込み・届いている Claude の印も、この形で）
+    }
+    requestProbe('読み込み');
+    if (loadedOwed) {
+      loadedOwed = false;
+      vscode.postMessage({ type: 'loaded', ok: result === 'done' && hasModel, bytes });
+    }
+  } finally {
+    loadsInFlight--;
+    firstLoadSettled = true;
+    flushPoints();
   }
-  requestProbe('読み込み');
 }
 
 window.addEventListener('message', (event) => {
@@ -1576,12 +2606,31 @@ window.addEventListener('message', (event) => {
     case 'probe':
       requestProbe('手動');
       break;
+    case 'point':
+      receivePoint(msg);
+      break;
+    case 'ghostData':
+      void onGhostData(msg);
+      break;
+    case 'sendMarksResult':
+      // 約束: { seq?, ok, path?（<置き場>/latest/note.md）, error? }。seq が最後に送ったものと違う（遅れて届いた古い返事）なら捨てる
+      if (typeof msg.seq === 'number' && msg.seq !== sendSeq) {
+        log(`古い送信の返事を捨てた: seq ${msg.seq}（最後に送ったのは ${sendSeq}）`);
+        break;
+      }
+      if (msg.ok) {
+        finishSend(true, `送りました（クリップボードに入れました）${typeof msg.path === 'string' ? `\n${msg.path}` : ''}`);
+      } else {
+        finishSend(false, typeof msg.error === 'string' && msg.error ? msg.error : '送れませんでした');
+      }
+      break;
     case 'error':
       ui.kicadNotice.hidden = true; // 赤字と案内カードが重ならないようにする
       if (!hasModel) {
         setStatus(''); // 読み込み中の表示と赤字が重ならないようにする
       }
       ui.message.textContent = msg.message;
+      settleFirstLoad(); // 形は来ない。溜めた point は ok:false で返す
       break;
     case 'status':
       // 書き出しが済んだ合図（空）は、届いた GLB の解析中なら「形を組み立て中…」を消さない
@@ -1598,6 +2647,7 @@ window.addEventListener('message', (event) => {
         ? `KiCad ${msg.version ? `${msg.version} ` : ''}は GLB を書き出せません。KiCad 8 以降に更新してください`
         : 'KiCad が見つかりません。KiCad をインストールしてください';
       ui.kicadNotice.hidden = false;
+      settleFirstLoad();
       break;
   }
 });
