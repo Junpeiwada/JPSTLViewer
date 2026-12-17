@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { exportGlb, findKicadCli, openInKicad as launchKicad, KicadCli, KicadMissing } from './kicad';
 import { GlbCache } from './glbCache';
-import { externalUris, isCompleteGltf, uriToRelativePath } from './gltfResources';
+import { externalUris, isCompleteGltf, uriToRelativePath, usesBasisTexture } from './gltfResources';
 import {
   ClaudeMark,
   GhostResult,
@@ -672,7 +672,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const isPcb = isPcbUri(uri);
     const isGltf = isGltfUri(uri);
     const cad = cadKindOf(uri);
-    panel.webview.html = this.buildHtml(panel.webview, mediaRoot, cad !== null);
+    // CSP で eval を許すか。STEP / IGES は最初から。glTF は KTX2 テクスチャを使うと読んで分かったときに許し、HTML を入れ直す（sendFile）
+    let allowEval = cad !== null;
+    panel.webview.html = this.buildHtml(panel.webview, mediaRoot, allowEval);
     // 実行中の KiCad 書き出し。新しい書き出しの開始・裏に回る・閉じるで中断する
     let exporting: AbortController | undefined;
     const abortExport = () => {
@@ -948,6 +950,12 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
                 ? isCompleteIges(data)
                 : isCompleteFile(data);
           if (complete || attempt === RETRY_COUNT) {
+            // KTX2 テクスチャの展開には eval が要る。許していない webview なら許した HTML で作り直し、その ready から読み直させる
+            if (isGltf && !allowEval && usesBasisTexture(data)) {
+              allowEval = true;
+              rebuildWebview('KTX2 テクスチャを使うので、eval を許した webview に作り直す');
+              return;
+            }
             // glTF が参照する .bin や画像も読んで添える（webview はファイルを読めない）
             const { resources, missing } = isGltf ? await readGltfResources(data) : { resources: undefined, missing: [] };
             if (gen !== generation) {
@@ -1207,26 +1215,31 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
             panel.webview.postMessage({ type: 'error', message: 'GPU の描画が戻りません。タブを閉じて開き直してください' });
             break;
           }
-          log(`reinit: webview を作り直す${msg.manual ? '（ボタンから）' : ''}`);
           lastReinit = Date.now();
-          ready = false;
-          entry.alive = false;
-          entry.wasAlive = false;
-          entry.readySeen = false;
-          entry.loaded = false;
-          entry.sentBytes = undefined;
-          entry.sent = undefined;
-          // 待っている命令は作り直しで消えるので、その場で失敗にする
-          this.failPending(entry, 'ビューアを作り直したため中断しました');
-          generation++;
-          webviewId++;
-          abortExport();
-          cancelReloadTimer();
-          // buildHtml は毎回ちがう nonce を入れるので HTML が変わり、webview が読み込み直される
-          panel.webview.html = this.buildHtml(panel.webview, mediaRoot, cad !== null);
+          rebuildWebview(`reinit: webview を作り直す${msg.manual ? '（ボタンから）' : ''}`);
           break;
       }
     });
+
+    /** HTML を入れ直して webview を作り直す（作り直した側がまた ready を送ってくる）。sendFile からも呼ぶ */
+    const rebuildWebview = (reason: string) => {
+      log(reason);
+      ready = false;
+      entry.alive = false;
+      entry.wasAlive = false;
+      entry.readySeen = false;
+      entry.loaded = false;
+      entry.sentBytes = undefined;
+      entry.sent = undefined;
+      // 待っている命令は作り直しで消えるので、その場で失敗にする
+      this.failPending(entry, 'ビューアを作り直したため中断しました');
+      generation++;
+      webviewId++;
+      abortExport();
+      cancelReloadTimer();
+      // buildHtml は毎回ちがう nonce を入れるので HTML が変わり、webview が読み込み直される
+      panel.webview.html = this.buildHtml(panel.webview, mediaRoot, allowEval);
+    };
 
     // 裏に回ると webview はふつう破棄され、戻ると作り直されて ready → load で読み直す。
     // 破棄されなかった場合に備え、隠れている間の変更は表に戻ったときに読み直す
@@ -1362,7 +1375,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     };
   }
 
-  /** allowEval: STEP / IGES のパネルだけ true。occt（emscripten の embind）が関数を new Function で作るため */
+  /** allowEval: STEP / IGES と、KTX2 テクスチャを使う glTF のパネルだけ true。occt・Basis のトランスコーダ（emscripten の embind）が関数を new Function で作るため */
   private buildHtml(webview: vscode.Webview, mediaRoot: vscode.Uri, allowEval: boolean): string {
     const nonce = [...Array(32)].map(() => Math.floor(Math.random() * 36).toString(36)).join('');
     const script = webview.asWebviewUri(vscode.Uri.joinPath(mediaRoot, 'webview.js'));
@@ -1373,8 +1386,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
       `img-src ${webview.cspSource} blob: data:`,
       `style-src ${webview.cspSource}`,
       // wasm-unsafe-eval は WebAssembly のコンパイルだけを許す（JS の eval は許さない）。glTF の meshopt 圧縮の展開に使う
-      // STEP / IGES のパネルだけ unsafe-eval も許す。occt-import-js の embind が呼び出しの関数を new Function で作り、
-      // blob の Worker は文書の CSP を引き継ぐので Worker だけ緩めることはできない。ほかのパネル（STL・glTF・基板）は厳しいまま残す。
+      // STEP / IGES と KTX2 テクスチャを使う glTF のパネルだけ unsafe-eval も許す。occt-import-js・Basis の embind が呼び出しの関数を new Function で作り、
+      // blob の Worker は文書の CSP を引き継ぐので Worker だけ緩めることはできない。ほかのパネル（STL・KTX2 を使わない glTF・基板）は厳しいまま残す。
       // メインスレッドにも効くので、ファイル由来の文字列（部品名など）は textContent / テキストノードだけで扱い、innerHTML・eval 系に渡さないこと
       `script-src 'nonce-${nonce}' 'wasm-unsafe-eval'${allowEval ? " 'unsafe-eval'" : ''}`,
       // 解析の Worker は webview.js に埋め込んだ JS を blob から起動する

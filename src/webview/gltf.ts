@@ -34,6 +34,34 @@ function decoders(renderer: THREE.WebGLRenderer) {
   return { draco: dracoLoader, ktx2: ktx2Loader };
 }
 
+/** CSP で new Function が許されているか（Worker は文書の CSP を引き継ぐので、ここで分かる） */
+function evalAllowed(): boolean {
+  try {
+    new Function('');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** KTX2（Basis）テクスチャ（KHR_texture_basisu）を使っているか。GLB は JSON のチャンク、.gltf は全体を JSON として読む */
+function usesBasisTexture(data: Uint8Array): boolean {
+  try {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    let text: string;
+    if (data.byteLength >= 20 && view.getUint32(0, true) === 0x46546c67) {
+      const len = view.getUint32(12, true);
+      text = new TextDecoder().decode(data.subarray(20, Math.min(20 + len, data.byteLength)));
+    } else {
+      text = new TextDecoder().decode(data);
+    }
+    const used = (JSON.parse(text) as { extensionsUsed?: unknown }).extensionsUsed;
+    return Array.isArray(used) && used.includes('KHR_texture_basisu');
+  } catch {
+    return false;
+  }
+}
+
 export interface GltfPart {
   key: string;   // 隠した部品を覚えるときの名前（同じ名前があれば #2, #3 … を付ける）
   label: string;
@@ -63,6 +91,11 @@ export async function loadGltf(
   const manager = new THREE.LoadingManager();
   // GLTFLoader は uri をそのまま（path は空）読みに行くので、拡張から届いた中身の blob に差し替える
   manager.setURLModifier((url) => urls.get(url) ?? urls.get(safeDecode(url)) ?? url);
+  // Basis のトランスコーダ（embind）は Worker の中で new Function を使う。CSP で禁じられていると Worker の中で黙って止まり、
+  // 読み込みがいつまでも返らない。eval を許すのは KTX2 を使うファイルのパネルだけ（拡張が判断）なので、ここで先に断る
+  if (usesBasisTexture(data) && !evalAllowed()) {
+    throw new Error('KTX2（Basis）テクスチャを展開できません: このパネルでは展開に要るスクリプトの実行が許されていません。タブを開き直してください');
+  }
   const { draco, ktx2 } = decoders(renderer);
   const loader = new GLTFLoader(manager).setMeshoptDecoder(MeshoptDecoder).setDRACOLoader(draco).setKTX2Loader(ktx2);
   const buffer = (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength

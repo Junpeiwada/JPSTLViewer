@@ -21,6 +21,16 @@ export function isCompleteGltf(data: Uint8Array): boolean {
 interface GltfJson {
   buffers?: { uri?: unknown }[];
   images?: { uri?: unknown }[];
+  extensionsUsed?: unknown;
+}
+
+/**
+ * KTX2（Basis）テクスチャ（KHR_texture_basisu）を使っているか。
+ * Basis のトランスコーダ（emscripten の embind）は new Function を使うので、使うファイルのパネルだけ CSP で eval を許す
+ */
+export function usesBasisTexture(data: Uint8Array): boolean {
+  const used = readJson(data)?.extensionsUsed;
+  return Array.isArray(used) && used.includes('KHR_texture_basisu');
 }
 
 function readJson(data: Uint8Array): GltfJson | null {
