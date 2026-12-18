@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>jp.junpeiwada.JPSTLViewer</string>
+<key>CFBundleName</key><string>JPSTLViewer</string>
+<key>CFBundleExecutable</key><string>JPSTLViewer</string>
+<key>CFBundleIconFile</key><string>Viewer</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>CFBundleDocumentTypes</key><array><dict>
+<key>CFBundleTypeName</key><string>3D Model</string>
+<key>CFBundleTypeRole</key><string>Viewer</string>
+<key>LSHandlerRank</key><string>Alternate</string>
+<key>CFBundleTypeExtensions</key><array>
+<string>stl</string><string>3mf</string><string>glb</string>
+<string>step</string><string>stp</string><string>igs</string><string>iges</string>
+</array></dict></array>
+</dict></plist>

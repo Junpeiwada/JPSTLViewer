@@ -4,6 +4,8 @@ import * as esbuild from 'esbuild';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+const mac = process.argv.includes('--mac');
+const media = mac ? 'out/JPSTLViewer.app/Contents/Resources' : 'media';
 const watch = process.argv.includes('--watch');
 
 /**
@@ -45,10 +47,10 @@ const cadWorkerPlugin = workerCodePlugin('cad-worker-code', 'src/webview/cadWork
  * 拡張機能が同梱して配るため。ビルドのたびに（watch でも最初に 1 回）コピーする
  */
 const occtFiles = ['occt-import-js.js', 'occt-import-js.wasm', 'license.occt-import-js.txt', 'license.occt.txt'];
-fs.mkdirSync('media/occt', { recursive: true });
+fs.mkdirSync(path.join(media, 'occt'), { recursive: true });
 for (const f of occtFiles) {
   try {
-    fs.copyFileSync(path.join('node_modules/occt-import-js/dist', f), path.join('media/occt', f));
+    fs.copyFileSync(path.join('node_modules/occt-import-js/dist', f), path.join(media, 'occt', f));
   } catch (err) {
     throw new Error(
       `occt-import-js が node_modules にありません。npm install を実行してください（${f}: ${err instanceof Error ? err.message : String(err)}）`,
@@ -66,9 +68,9 @@ const decoderFiles = [
   ['node_modules/three/examples/jsm/libs/basis', 'basis_transcoder.js'],
   ['node_modules/three/examples/jsm/libs/basis', 'basis_transcoder.wasm'],
 ];
-fs.mkdirSync('media/decoders', { recursive: true });
+fs.mkdirSync(path.join(media, 'decoders'), { recursive: true });
 for (const [dir, f] of decoderFiles) {
-  fs.copyFileSync(path.join(dir, f), path.join('media/decoders', f));
+  fs.copyFileSync(path.join(dir, f), path.join(media, 'decoders', f));
 }
 
 const options = {
@@ -78,7 +80,7 @@ const options = {
   target: 'es2020',
   minify: true,
   sourcemap: false,
-  outfile: 'media/webview.js',
+  outfile: path.join(media, 'webview.js'),
   logLevel: 'info',
   plugins: [parseWorkerPlugin, cadWorkerPlugin],
   // three の DRACOLoader / KTX2Loader は読み込んだ時点で new URL('../libs/…', import.meta.url) を作る。
@@ -92,4 +94,8 @@ if (watch) {
   await ctx.watch();
 } else {
   await esbuild.build(options);
+  if (mac) {
+    await esbuild.build({ entryPoints: ['macos/bridge.ts'], bundle: true,
+      target: 'es2020', outfile: path.join(media, 'bridge.js') });
+  }
 }

@@ -7,11 +7,15 @@ import type { FaceFit } from './facepick';
 
 // ===== 見た目・並びの定数 =============================================
 // 道具の帯に並べる「選んで使う」道具（ボタンは配列から作る）。並びは ペン・文字・ピン・矢印・面・穴・消しゴム
+const macHost = document.documentElement.dataset.host === 'mac';
+const recipient = macHost ? 'ChatGPT' : 'Claude';
+const shareLabel = macHost ? 'ChatGPT 用にコピー' : 'Claude に送る';
+
 const TOOLS: { tool: Tool; label: string; title: string }[] = [
   { tool: 'pen', label: 'ペン', title: '線を描く（D）。もう一度押す・D・Esc で見るモードに戻る' },
   { tool: 'text', label: '文字', title: 'クリックした所に文字を置く（Enter で確定・Esc でやめる）' },
-  { tool: 'pin', label: 'ピン', title: 'クリックでピンを置く（A, B…。点の座標と面の向きを Claude に渡す）' },
-  { tool: 'arrow', label: '矢印', title: '始点 → 終点の順にクリック（Esc で始点をやめる）。差 [dx, dy, dz] を Claude に渡す' },
+  { tool: 'pin', label: 'ピン', title: `クリックでピンを置く（A, B…。点の座標と面の向きを ${recipient} に渡す）` },
+  { tool: 'arrow', label: '矢印', title: `始点 → 終点の順にクリック（Esc で始点をやめる）。差 [dx, dy, dz] を ${recipient} に渡す` },
   { tool: 'face', label: '面・穴', title: 'クリックした面・穴を拾う（平面は法線と面積、穴は直径と軸）。もう一度押す・Esc で見るモードに戻る' },
   { tool: 'eraser', label: '消しゴム', title: 'なぞった線・クリックした文字や印を 1 つずつ消す' },
 ];
@@ -175,7 +179,7 @@ export function createPointUi(opts: PointUiOptions): PointUi {
 
   const button = el('button', undefined, '指示');
   button.id = 'pointBtn';
-  button.title = 'ビューアの上に線や文字を描いて、Claude に画像と座標を送る（D でペン）';
+  button.title = macHost ? 'ChatGPT 用の画像と指示を作る（D でペン）' : 'ビューアの上に線や文字を描いて、Claude に画像と座標を送る（D でペン）';
   button.disabled = true; // モデルを読み込むまで押せない（main.ts が setEnabled で戻す）
   opts.buttonAfter.after(button);
 
@@ -230,10 +234,10 @@ export function createPointUi(opts: PointUiOptions): PointUi {
     redoBtn.title = IS_MAC ? '取り消したものを戻す（⇧⌘Z）' : '取り消したものを戻す（Ctrl+Shift+Z / Ctrl+Y）';
     redoBtn.addEventListener('click', () => marks.redo());
     clearBtn = el('button', undefined, 'すべて消す');
-    clearBtn.title = 'ユーザーの描き込みをすべて消す（取り消せる。Claude の印は消えない）';
+    clearBtn.title = macHost ? '描き込みをすべて消す（取り消せる）' : 'ユーザーの描き込みをすべて消す（取り消せる。Claude の印は消えない）';
     clearBtn.addEventListener('click', () => marks.clearUser());
-    sendBtn = el('button', 'pointSend', 'Claude に送る');
-    sendBtn.title = '画面の絵・視点・描き込みの座標を Claude に渡す（描き込みが無くても送れる）';
+    sendBtn = el('button', 'pointSend', shareLabel);
+    sendBtn.title = macHost ? '画像と座標付きの指示を用意します。自動送信はしません' : '画面の絵・視点・描き込みの座標を Claude に渡す（描き込みが無くても送れる）';
     sendBtn.addEventListener('click', () => {
       if (!sending) opts.onSend();
     });
@@ -256,8 +260,7 @@ export function createPointUi(opts: PointUiOptions): PointUi {
     list.append(
       el('div', 'pointHead', '印の一覧'),
       userBox,
-      el('div', 'pointHead', 'Claude の印'),
-      claudeBox,
+      ...(macHost ? [] : [el('div', 'pointHead', 'Claude の印'), claudeBox]),
       el('div', 'pointHead', '全体への指示'),
       memoBox,
       resultBox,
@@ -464,7 +467,7 @@ export function createPointUi(opts: PointUiOptions): PointUi {
       sending = busy;
       if (!built) return;
       sendBtn.disabled = busy;
-      sendBtn.textContent = busy ? '送っています…' : 'Claude に送る';
+      sendBtn.textContent = busy ? (macHost ? '準備中…' : '送っています…') : shareLabel;
       if (busy) {
         resultBox.textContent = '';
         resultBox.className = '';

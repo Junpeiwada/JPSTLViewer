@@ -2713,7 +2713,7 @@ window.addEventListener('message', (event) => {
         break;
       }
       if (msg.ok) {
-        finishSend(true, `送りました（クリップボードに入れました）${typeof msg.path === 'string' ? `\n${msg.path}` : ''}`);
+        finishSend(true, document.documentElement.dataset.host === 'mac' ? '画像と指示を用意しました。下のボタンでコピーできます。' : `送りました（クリップボードに入れました）${typeof msg.path === 'string' ? `\n${msg.path}` : ''}`);
       } else {
         finishSend(false, typeof msg.error === 'string' && msg.error ? msg.error : '送れませんでした');
       }
