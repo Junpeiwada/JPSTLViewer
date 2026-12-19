@@ -877,6 +877,8 @@ async function checkNote(t) {
 
   // 入力の検査（壊れた要素を捨てる）
   const good = { id: 'p1', label: 'pen1', color: 'red', kind: 'pen', points: [[0, 0, 0], [1, 1, 1]] };
+  const dot = sanitizeMarks([{ ...good, points: [[1, 2, 3]] }]);
+  t.ok(formatNote({ ...base, marks: dot }).includes('points=[[1, 2, 3]]'), 'ペン: 指示に点の座標を出す');
   const cleaned = sanitizeMarks([
     good,
     null,
@@ -1373,7 +1375,7 @@ async function checkMarks(t) {
 
   // load の検査: 壊れた要素
   const broken = [
-    null, 5, 'x', [], {}, { kind: 'pen' }, { kind: 'pen', points: [[0, 0, 0]] }, { kind: 'pen', points: 'abc' },
+    null, 5, 'x', [], {}, { kind: 'pen' }, { kind: 'pen', points: [] }, { kind: 'pen', points: 'abc' },
     { kind: 'pen', points: [[0, 0, 0], [NaN, 0, 0]] }, { kind: 'pen', points: [[0, 0, 0], [Infinity, 0, 0], [1, 1]] },
     { kind: 'text', at: [0, 0, 0], text: '' }, { kind: 'text', at: [0, 0], text: 'x' }, { kind: 'text', at: [0, 0, NaN], text: 'x' },
     { kind: 'text', at: [0, 0, 0] }, { kind: 'pin', at: 'a' }, { kind: 'arrow', from: [0, 0, 0] }, { kind: 'face', at: [0, 0, 0] },
@@ -1620,14 +1622,15 @@ async function checkPen(t) {
     else globalThis.document = previous;
   }
   marks.setTool('pen');
-  const fire = (type, x) => listeners[type]({
+  const fire = (type, x, samples) => listeners[type]({
+    getCoalescedEvents: samples && (() => samples.map(clientX => ({ clientX, clientY: 200 }))),
     type, pointerId: 1, button: 0, buttons: type === 'pointermove' ? 1 : 0,
     clientX: x, clientY: 200, preventDefault() {}, stopPropagation() {},
   });
-  async function stroke(move, end, up) {
+  async function stroke(move, end, up, samples) {
     const before = marks.getUserMarks().length;
     fire('pointerdown', 200);
-    if (move) fire('pointermove', move);
+    if (move) fire('pointermove', move, samples);
     fire(end, up);
     fire('lostpointercapture', 0);
     await marks.settle();
@@ -1645,7 +1648,35 @@ async function checkPen(t) {
     t.ok(interrupted.length === 1 && JSON.stringify(interrupted[0].points) === JSON.stringify(normal[0]?.points),
       'ペン: 中断時は最後に描いた位置まで残す ' + end);
   }
-  t.ok((await stroke(null, 'pointerup', 202)).length === 0, 'ペン: クリックの微動は残さない');
+  t.ok((await stroke(null, 'pointerup', 201)).length === 1, 'ペン: 1px の線も残す');
+  t.ok((await stroke(201, 'pointercancel', 0)).length === 1, 'ペン: 中断した短い線も残す');
+  const loop = await stroke(200, 'pointerup', 200, [220, 240, 200]);
+  t.ok(loop[0]?.points.length === 4, 'ペン: 速く往復して始点に戻っても途中の座標を残す');
+  marks.setUserMarks([]);
+  t.ok((await stroke(null, 'pointercancel', 0)).length === 0, 'ペン: 押しただけで中断されたら点は置かない');
+  const dots = await stroke(null, 'pointerup', 200);
+  t.ok(dots.length === 1 && dots[0].points.length === 1, 'ペン: クリックだけで点を置く');
+  marks.undo();
+  t.ok(marks.getUserMarks().length === 0, 'ペン: 点を取り消す');
+  marks.redo();
+  marks.setUserMarks(marks.getUserMarks());
+  t.ok(marks.getUserMarks().length === 1 && JSON.stringify(marks.getUserMarks()) === JSON.stringify(dots),
+    'ペン: 点をやり直して保存・復元できる');
+  const circles = [];
+  marks.paint({
+    save() {}, restore() {}, setLineDash() {}, beginPath() {}, fill() {}, strokeText() {}, fillText() {},
+    arc(x, y, r) { circles.push({ x, y, r }); },
+  }, 400, 400, false);
+  t.ok(circles.length === 2 && circles.every(c => c.x === 200 && c.y === 200 && c.r > 0),
+    'ペン: 送信画像のクリック位置に縁取りと点を描く');
+  marks.setTool('eraser');
+  canvas.clientWidth = canvas.clientHeight = 400;
+  fire('pointerdown', 200);
+  fire('pointerup', 200);
+  canvas.clientWidth = canvas.clientHeight = 0;
+  t.ok(marks.getUserMarks().length === 0, 'ペン: 消しゴムで点を消せる');
+  marks.undo();
+  t.ok(marks.getUserMarks().length === 1, 'ペン: 消した点を戻せる');
 }
 
 // ===== 実行 ============================================================

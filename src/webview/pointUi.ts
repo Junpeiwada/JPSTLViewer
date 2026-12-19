@@ -12,7 +12,7 @@ const recipient = macHost ? 'ChatGPT' : 'Claude';
 const shareLabel = macHost ? 'ChatGPT 用にコピー' : 'Claude に送る';
 
 const TOOLS: { tool: Tool; label: string; title: string }[] = [
-  { tool: 'pen', label: 'ペン', title: '線を描く（D）。もう一度押す・D・Esc で見るモードに戻る' },
+  { tool: 'pen', label: 'ペン', title: 'クリックで点、ドラッグで線を描く（D）。もう一度押す・D・Esc で見るモードに戻る' },
   { tool: 'text', label: '文字', title: 'クリックした所に文字を置く（Enter で確定・Esc でやめる）' },
   { tool: 'pin', label: 'ピン', title: `クリックでピンを置く（A, B…。点の座標と面の向きを ${recipient} に渡す）` },
   { tool: 'arrow', label: '矢印', title: `始点 → 終点の順にクリック（Esc で始点をやめる）。差 [dx, dy, dz] を ${recipient} に渡す` },

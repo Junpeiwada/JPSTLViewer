@@ -30,9 +30,7 @@ const SHOT_POLL_MS = 100;         // 待つときの確かめ間隔
 // ユーザーの描き込み
 export const MARK_COLORS: Record<MarkColor, string> = { red: '#e5341d', blue: '#1f6feb', green: '#1a9e3e' };
 const PEN_W = 3;                  // ペンの線の太さ（px）
-const PEN_MIN_STEP_PX = 2;        // ドラッグ中に溜める点の最小間隔（画面上）
 const PEN_MAX_RAW = 4000;         // ドラッグ中に溜める点の上限（超えたらその場で半分に間引く）
-const PEN_MIN_LEN_PX = 4;         // これより短い線（ただのクリック）は置かない
 const SLICE_MS = 12;              // 点ごとのレイを飛ばす処理を 1 回に続ける時間。超えたら一度画面に返す
 const CLICK_PX = 4;               // 押してから離すまでにこれ以上動いたらドラッグとみなす（計測と同じ）
 const ERASE_PX = 8;               // 消しゴムが線・文字に届く画面上の距離
@@ -996,6 +994,7 @@ export class Marks {
       if (this._tool === 'pen') {
         const rect = this.canvas.getBoundingClientRect();
         this.stroke = { pointerId: e.pointerId, pts: [{ x: e.clientX - rect.left, y: e.clientY - rect.top }], rect };
+        this.draw();
       } else {
         this.erasing = { pointerId: e.pointerId, items: [] };
         this.eraseAt(e.clientX, e.clientY);
@@ -1017,13 +1016,12 @@ export class Marks {
       return;
     }
     if (s && e.pointerId === s.pointerId) {
-      const p = { x: e.clientX - s.rect.left, y: e.clientY - s.rect.top };
-      const last = s.pts[s.pts.length - 1];
-      if (Math.hypot(p.x - last.x, p.y - last.y) >= PEN_MIN_STEP_PX) {
-        if (s.pts.length >= PEN_MAX_RAW) {
-          s.pts = thin(s.pts, PEN_MAX_RAW / 2); // 上限に来たらその場で半分に間引く（線は伸び続ける）
-        }
-        s.pts.push(p);
+      // 速い往復では通知の前後だけ見ると動いていないように見える。まとめて届いた途中の点も拾う。
+      let changed = false;
+      for (const sample of e.getCoalescedEvents?.() ?? []) {
+        if (this.appendPenPoint(s, sample)) changed = true;
+      }
+      if (this.appendPenPoint(s, e) || changed) {
         this.draw(); // ドラッグ中は 2D だけ。レイは離したときにまとめて飛ばす
       }
       return;
@@ -1140,16 +1138,18 @@ export class Marks {
       this.stroke = null;
       // 速い線では最後の移動が pointermove に届かない。取りこぼし後のホバー位置は使わない。
       if (e.type === 'pointerup' && e.button === 0) {
-        const p = { x: e.clientX - s.rect.left, y: e.clientY - s.rect.top };
-        const last = s.pts[s.pts.length - 1];
-        if (p.x !== last.x || p.y !== last.y) {
-          s.pts.push(p);
-        }
+        this.appendPenPoint(s, e);
       }
       if (release) {
         this.releaseCapture(e.pointerId);
       }
-      this.finishStroke(s);
+      // 動かずに入力が中断された場合はクリックと区別する。
+      if (s.pts.length === 1 && e.type !== 'pointerup') {
+        this.draw();
+        this.opts.onChange();
+      } else {
+        this.finishStroke(s);
+      }
       return true;
     }
     const er = this.erasing;
@@ -1179,17 +1179,21 @@ export class Marks {
 
   // ---- ペン ------------------------------------------------------------
 
+  private appendPenPoint(s: { pts: Px[]; rect: DOMRect }, e: PointerEvent): boolean {
+    const p = { x: e.clientX - s.rect.left, y: e.clientY - s.rect.top };
+    const last = s.pts[s.pts.length - 1];
+    if (p.x === last.x && p.y === last.y) {
+      return false;
+    }
+    if (s.pts.length >= PEN_MAX_RAW) {
+      s.pts = thin(s.pts, PEN_MAX_RAW / 2);
+    }
+    s.pts.push(p);
+    return true;
+  }
+
   /** ドラッグが終わった線を、間引いて仕事の列に入れる。レイは時間を区切って飛ばす（重いメッシュでも固めない） */
   private finishStroke(s: { pts: Px[]; rect: DOMRect }) {
-    let len = 0;
-    for (let i = 1; i < s.pts.length; i++) {
-      len += Math.hypot(s.pts[i].x - s.pts[i - 1].x, s.pts[i].y - s.pts[i - 1].y);
-    }
-    if (s.pts.length < 2 || len < PEN_MIN_LEN_PX) {
-      this.draw();
-      this.opts.onChange();
-      return;
-    }
     // 離した時点のカメラの複製（レイを飛ばす間に視点が動いても、描いた絵のとおりに当てる）
     // clone(false) は子（ライト・影の部品）まで複製しない。行列・投影は Camera.copy が写す
     this.camera.updateMatrixWorld(true);
@@ -1299,7 +1303,7 @@ export class Marks {
         }
       }
     }
-    if (points.length < 2) {
+    if (points.length === 0) {
       return null;
     }
     return {
@@ -1338,6 +1342,9 @@ export class Marks {
       let hit = false;
       if (m.kind === 'pen') {
         const pts = m.points.map((p) => this.toScreen(fromCad(p, f.kind, f.origin), w, h));
+        if (pts.length === 1 && pts[0]) {
+          hit = Math.hypot(x - pts[0].x, y - pts[0].y) <= ERASE_PX;
+        }
         for (let k = 1; k < pts.length && !hit; k++) {
           const a = pts[k - 1];
           const b = pts[k];
@@ -1529,6 +1536,13 @@ function planePoint(cam: THREE.PerspectiveCamera, rect: DOMRect, p: Px, anchor: 
 function drawPen(ctx: CanvasRenderingContext2D, pts: (Px | null)[], color: string, label: string) {
   ctx.setLineDash([]);
   for (const [style, width] of [[HALO_COLOR, PEN_W + HALO_W], [color, PEN_W]] as const) {
+    if (pts.length === 1 && pts[0]) {
+      ctx.fillStyle = style;
+      ctx.beginPath();
+      ctx.arc(pts[0].x, pts[0].y, width / 2, 0, Math.PI * 2);
+      ctx.fill();
+      continue;
+    }
     ctx.strokeStyle = style;
     ctx.lineWidth = width;
     ctx.beginPath();

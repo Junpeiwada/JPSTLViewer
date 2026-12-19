@@ -150,7 +150,9 @@ export function sanitize(r: unknown): UserMark | null {
         return null;
       }
       const points = thin(o.points.filter(isVec3), PEN_MAX_POINTS).map(roundVec);
-      return points.length >= 2 ? { ...base, kind: 'pen', points } : null;
+      // クリックは元から 1 点。壊れた線の一部を点として復元しない。
+      return points.length >= 2 || (o.points.length === 1 && points.length === 1)
+        ? { ...base, kind: 'pen', points } : null;
     }
     case 'text':
       return isVec3(o.at) && typeof o.text === 'string' && o.text !== ''
