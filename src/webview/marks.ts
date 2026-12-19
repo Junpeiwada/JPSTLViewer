@@ -1137,10 +1137,18 @@ export class Marks {
   private finishPointer(e: PointerEvent, release = true): boolean {
     const s = this.stroke;
     if (s && e.pointerId === s.pointerId) {
+      this.stroke = null;
+      // 速い線では最後の移動が pointermove に届かない。取りこぼし後のホバー位置は使わない。
+      if (e.type === 'pointerup' && e.button === 0) {
+        const p = { x: e.clientX - s.rect.left, y: e.clientY - s.rect.top };
+        const last = s.pts[s.pts.length - 1];
+        if (p.x !== last.x || p.y !== last.y) {
+          s.pts.push(p);
+        }
+      }
       if (release) {
         this.releaseCapture(e.pointerId);
       }
-      this.stroke = null;
       this.finishStroke(s);
       return true;
     }
@@ -1156,16 +1164,8 @@ export class Marks {
   }
 
   private onCancel(e: PointerEvent) {
-    if (this.stroke && e.pointerId === this.stroke.pointerId) {
-      this.releaseCapture(e.pointerId);
-      this.stroke = null;
-      this.draw();
-      this.opts.onChange();
-    }
-    if (this.erasing && e.pointerId === this.erasing.pointerId) {
-      this.releaseCapture(e.pointerId);
-      this.commitErase();
-    }
+    // 入力の中断では描けた所まで確定する。Esc による明示的な取り消しは cancel()。
+    this.finishPointer(e, false);
     this.down = null;
   }
 

@@ -1594,12 +1594,67 @@ async function checkNearest(t) {
   t.ok(!isDrawableClaudeMark(null) && !isDrawableClaudeMark('x') && !isDrawableClaudeMark(undefined) && !isDrawableClaudeMark({ kind: 'laser', at: [0, 0, 0] }), 'isDrawableClaudeMark: null・文字列・undefined・知らない kind は false');
 }
 
+// DOM の入力だけを模擬し、線の確定と 3D 座標への変換は実装を通す。
+async function checkPen(t) {
+  const { Marks } = await bundleImport('src/webview/marks.ts');
+  const THREE = await import('three');
+  const listeners = {};
+  const canvas = {
+    after() {}, setPointerCapture() {}, releasePointerCapture() {},
+    addEventListener(type, fn) { listeners[type] = fn; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }),
+    clientWidth: 0, clientHeight: 0, // 画面への描画は省く
+  };
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+  camera.position.z = 10;
+  const model = new THREE.Group();
+  model.add(new THREE.Mesh(new THREE.BoxGeometry(6, 6, 6)));
+  const previous = globalThis.document;
+  let marks;
+  try {
+    globalThis.document = { createElement: () => ({}) };
+    marks = new Marks(canvas, camera, model, () => ({ kind: 'file', origin: [0, 0, 0] }),
+      () => {}, { pickable: () => true, partOf: () => undefined, onChange() {}, requestRender() {} });
+  } finally {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  }
+  marks.setTool('pen');
+  const fire = (type, x) => listeners[type]({
+    type, pointerId: 1, button: 0, buttons: type === 'pointermove' ? 1 : 0,
+    clientX: x, clientY: 200, preventDefault() {}, stopPropagation() {},
+  });
+  async function stroke(move, end, up) {
+    const before = marks.getUserMarks().length;
+    fire('pointerdown', 200);
+    if (move) fire('pointermove', move);
+    fire(end, up);
+    fire('lostpointercapture', 0);
+    await marks.settle();
+    return marks.getUserMarks().slice(before);
+  }
+  const normal = await stroke(240, 'pointerup', 240);
+  t.ok(normal.length === 1, 'ペン: 通常の線は一度だけ確定');
+  for (const move of [null, 203]) {
+    const fast = await stroke(move, 'pointerup', 240);
+    t.ok(fast.length === 1 && fast[0].points.at(-1)[0] === normal[0]?.points.at(-1)[0],
+      'ペン: 移動通知が少なくても離した位置まで残す move=' + move);
+  }
+  for (const end of ['lostpointercapture', 'pointercancel']) {
+    const interrupted = await stroke(240, end, 0);
+    t.ok(interrupted.length === 1 && JSON.stringify(interrupted[0].points) === JSON.stringify(normal[0]?.points),
+      'ペン: 中断時は最後に描いた位置まで残す ' + end);
+  }
+  t.ok((await stroke(null, 'pointerup', 202)).length === 0, 'ペン: クリックの微動は残さない');
+}
+
 // ===== 実行 ============================================================
 
 async function main() {
   await checkFacepick(t);
   await checkAxes(t);
   await checkMarks(t);
+  await checkPen(t);
   await checkNearest(t);
   await checkNote(t);
   await checkPointing(t);
