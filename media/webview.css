@@ -248,6 +248,12 @@ body[data-theme='dark'] {
   border-color: var(--fg);
 }
 
+#sectionNote {
+  max-width: 220px;
+  font-size: 11px;
+  opacity: 0.8;
+}
+
 #sectionAxes {
   display: flex;
   gap: 4px;

@@ -1679,6 +1679,77 @@ async function checkPen(t) {
   t.ok(marks.getUserMarks().length === 1, 'ペン: 消した点を戻せる');
 }
 
+// ===== 断面の切り口（sectionCap）=======================================
+
+async function checkSectionCap(t) {
+  const { buildCap } = await bundleImport('src/webview/sectionCap.ts');
+  /** 直方体の三角形（外向き）。invert で裏返し（空洞の壁） */
+  const box = ([x0, y0, z0], [x1, y1, z1], invert = false) => {
+    const p = (i) => [i & 1 ? x1 : x0, i & 2 ? y1 : y0, i & 4 ? z1 : z0];
+    const quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    const tris = quads.flatMap(([a, b, c, d]) => [[p(a), p(b), p(c)], [p(a), p(c), p(d)]]);
+    return invert ? tris.map(([a, b, c]) => [a, c, b]) : tris;
+  };
+  const run = (tris, opts = {}) =>
+    buildCap({ positions: new Float32Array(tris.flat(2)), index: null, groupOf: null, axis: 2, at: 5, keep: -1, size: 10, ...opts });
+  /** 面積の合計と、法線（軸の向き）がそろっているか */
+  const measure = (cap, axis = 2) => {
+    let area = 0;
+    let up = 0;
+    let down = 0;
+    for (let i = 0; i < cap.index.length; i += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => Array.from(cap.positions.slice(cap.index[i + k] * 3, cap.index[i + k] * 3 + 3)));
+      const [u, v] = [(axis + 1) % 3, (axis + 2) % 3];
+      const s = ((b[u] - a[u]) * (c[v] - a[v]) - (b[v] - a[v]) * (c[u] - a[u])) / 2;
+      area += Math.abs(s);
+      if (s > 0) up++; else down++;
+    }
+    return { area, up, down };
+  };
+
+  const cube = box([0, 0, 0], [10, 10, 10]);
+  for (const axis of [0, 1, 2]) {
+    for (const keep of [1, -1]) {
+      const cap = run(cube, { axis, keep });
+      const m = measure(cap, axis);
+      t.near(m.area, 100, 1e-3, `切り口: 立方体の面積（軸 ${axis}・残す側 ${keep}）`);
+      t.ok((keep > 0 ? m.up : m.down) === 0 && !cap.incomplete, `切り口: 表が切り落とした側を向く（軸 ${axis}・残す側 ${keep}）`);
+    }
+  }
+  const hollow = [...cube, ...box([2, 2, 2], [8, 8, 8], true)];
+  t.near(measure(run(hollow)).area, 64, 1e-3, '切り口: 空洞は抜ける');
+  t.near(measure(run([...hollow, ...box([4, 4, 4], [6, 6, 6])])).area, 68, 1e-3, '切り口: 空洞の中の島は塗る');
+  t.near(measure(run(hollow.map(([a, b, c]) => [a, c, b]))).area, 64, 1e-3, '切り口: 全体が裏返しのメッシュでも同じ');
+  t.near(measure(run([...cube, ...box([20, 0, 0], [30, 10, 10])])).area, 200, 1e-3, '切り口: 離れた 2 つの立体');
+  t.near(measure(run([...cube, ...box([10, 0, 0], [20, 10, 10])])).area, 200, 1e-3, '切り口: 面で接する 2 つの立体');
+  t.near(measure(run(hollow, { at: 8 })).area, 64, 1e-3, '切り口: 空洞の天井とぴったり同じ高さ');
+  t.ok(!run(cube, { at: 10 }).cuts && run(cube, { at: 10 - 1e-3 }).cuts, '切り口: モデルの端では何も切らない');
+  t.ok(run(cube, { at: 12 }).index.length === 0, '切り口: モデルの外では空');
+
+  const grouped = run([...cube, ...box([10, 0, 0], [20, 10, 10])], { groupOf: new Uint16Array(24).fill(1, 12) });
+  t.near(measure(grouped).area, 200, 1e-3, '切り口: 部品ごとに分けて作る');
+  const index = Uint32Array.from({ length: 36 }, (_, i) => i + 36);
+  t.near(measure(run([...cube, ...box([20, 0, 0], [25, 10, 10])], { index })).area, 50, 1e-3, '切り口: 隠した部品（index に無い三角形）は塗らない');
+
+  t.ok(run(cube.filter((_, i) => i !== 4 && i !== 5)).incomplete, '切り口: 壁の無いメッシュは閉じられないと知らせる');
+  const noWall = (tris) => tris.filter((_, i) => i !== 4 && i !== 5);
+  const cavity = box([2, 2, 2], [8, 8, 8], true);
+  const openOuter = run([...noWall(cube), ...cavity]);
+  t.ok(openOuter.incomplete && openOuter.index.length === 0, '切り口: 外周が閉じないとき、残った空洞を塗らない');
+  const openCavity = run([...cube, ...noWall(cavity)]);
+  t.ok(openCavity.incomplete, '切り口: 空洞が閉じないときも知らせる');
+  t.near(measure(openCavity).area, 64, 1e-3, '切り口: 空洞が閉じないときも空洞は抜く');
+  const grid = [];
+  for (let i = 0; i < 400; i++) grid.push(...box([(i % 20) * 3 + 1, Math.floor(i / 20) * 3 + 1, -1], [(i % 20) * 3 + 2, Math.floor(i / 20) * 3 + 2, 11], true));
+  const started = performance.now();
+  t.near(measure(run([...box([0, 0, 0], [61, 61, 10]), ...grid], { size: 45 })).area, 61 * 61 - 400, 0.05, '切り口: 穴 400 個の板');
+  t.ok(performance.now() - started < 3000, '切り口: 穴 400 個の板が 3 秒以内');
+
+  const gap = cube.map((tri, i) => (i === 4 || i === 5 ? tri.map(([x, y, z]) => [x, y + 0.003, z]) : tri));
+  const joined = run(gap);
+  t.ok(!joined.incomplete && Math.abs(measure(joined).area - 100) < 0.1, '切り口: 小さな隙間はつないで閉じる');
+}
+
 // ===== 実行 ============================================================
 
 async function main() {
@@ -1689,6 +1760,7 @@ async function main() {
   await checkNearest(t);
   await checkNote(t);
   await checkPointing(t);
+  await checkSectionCap(t);
   console.log(t.failed === 0 ? `全 ${t.total} 件 OK` : `${t.failed} 件 NG（全 ${t.total} 件）`);
   process.exit(t.failed === 0 ? 0 : 1);
 }

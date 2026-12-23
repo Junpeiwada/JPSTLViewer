@@ -16,3 +16,6 @@ _temp/**
 sample/**
 
 macos/**
+.playwright-mcp/**
+out/JPSTLViewer.app/**
+out/Viewer.iconset/**

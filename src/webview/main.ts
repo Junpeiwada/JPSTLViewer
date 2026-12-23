@@ -13,6 +13,7 @@ import parseWorkerCode from 'parse-worker-code';
 import type { GlbLayers } from './glb';
 import { disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
+import { buildCap, type Cap, type CapInput } from './sectionCap';
 import { Marks, type ClaudeMark, type Tool, type UserMark } from './marks';
 import { isVec3 } from './markStore';
 import { dirFromCad, dirToCad, fromCad, toCad, type Vec3 } from './axes';
@@ -75,8 +76,15 @@ const GHOST_REF = 'HEAD';                                 // 「前の版」ボ�
 const GHOST_PREV_COLOR = '#e5484d';                       // 前の版の色（半透明の赤）
 const GHOST_CUR_COLOR = '#30a46c';                        // 今の版の色（半透明の緑。重ねている間だけ）
 const GHOST_OPACITY = 0.45;                               // 前の版・今の版の不透明度
+const CAP_COLORS = ['#f08c2e', '#3d7fd6', '#d6409f'];    // 断面の切り口の色の候補。モデルの色からいちばん遠いものを使う
+const CAP_COMPARE_COLORS = 8;                             // ファイルの色で塗るとき、多い順にこの数の色と比べる
+const CAP_SLOW_MS = 50;                                   // 切り口の計算がこれより長くかかったモデルでは、スライダーを動かす間は切り口を省く
+const CAP_SETTLE_MS = 150;                                // スライダーがこの時間止まったら、省いた切り口を作る
+const CLIP_NUDGE_RATIO = 1e-5;                            // 切り口を作ったとき、切り取り平面をずらす量（モデル半径の倍数）
 const GHOST_ERROR_PREFIX = '前の版を重ねられません: ';       // 画面に出す理由の頭（成功したとき・消したときに、これで始まる表示だけ消す）
 // ======================================================================
+
+const SECTION_NOTE = 'メッシュに隙間があり、切り口の一部が正しくないことがあります';
 
 // 画面の部品はここで組み立てる。HTML 側に置くと、拡張を入れ直してウィンドウを
 // リロードしていないとき（古い HTML ＋新しい JS）に要素が足りず、何も描かれなくなる
@@ -116,6 +124,7 @@ document.body.insertAdjacentHTML(
     <button data-axis="z" title="Z 軸に垂直な面で切る">Z</button>
   </div>
   <label title="切る位置（CAD の軸の値・mm）。この位置より＋側を切り落とす"><span>位置</span><input id="sectionAt" type="range" min="0" max="1" step="0.1"><output id="sectionAtVal"></output></label>
+  <div id="sectionNote" hidden>${SECTION_NOTE}</div>
   <button id="sectionOff" title="断面を解除する（モデル全体を見る）">切らない</button>
 </div>
 <div id="layers" class="popover" hidden>
@@ -156,6 +165,7 @@ const ui = {
   copyColor: document.getElementById('copyColor') as HTMLButtonElement,
   lightsBtn: document.getElementById('lightsBtn') as HTMLButtonElement,
   lights: document.getElementById('lights') as HTMLElement,
+  sectionNote: document.getElementById('sectionNote') as HTMLElement,
   sectionBtn: document.getElementById('sectionBtn') as HTMLButtonElement,
   sectionPanel: document.getElementById('sectionPanel') as HTMLElement,
   sectionAxes: Array.from(document.querySelectorAll<HTMLButtonElement>('#sectionAxes button')),
@@ -459,6 +469,14 @@ overlay.receiveShadow = true;
 overlay.visible = false;
 model.add(overlay);
 
+// 断面の切り口（ふた）。content の子にして、ピン・計測がモデルと同じように当たるようにする
+const capMat = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
+const cap = new THREE.Mesh(new THREE.BufferGeometry(), capMat);
+cap.castShadow = true;
+cap.receiveShadow = true;
+cap.visible = false;
+content.add(cap);
+
 // ---- 長さの計測（画面に重ねる定規）----
 // レイを当てる対象（計測と印で同じ絞り込みを使う）
 /** marks.overlay（面の塗り。userData.overlay が付いたグループ）の中の物か */
@@ -555,6 +573,57 @@ composer.addPass(new RenderPass(scene, camera));
 const gtao = new GTAOPass(scene, camera, 1, 1);
 gtao.blendIntensity = 0.8;
 composer.addPass(gtao);
+clipGtao();
+
+/**
+ * AO の法線・深度の描画でもモデルを断面で切る（切らないと、切り落とした部分の陰りが切り口や床に乗る）。
+ * 上書き材質は 1 つなので、そのまま平面を付けると床と切り口まで切れる。
+ * 切っているときだけ、モデル（平面あり）と、床・切り口（平面なし）の 2 回に分けて描く
+ */
+function clipGtao() {
+  type RenderOverride = (r: THREE.WebGLRenderer, m: THREE.Material, ...rest: unknown[]) => void;
+  const pass = gtao as unknown as { _renderOverride?: RenderOverride; normalMaterial: THREE.Material };
+  const original = pass._renderOverride;
+  if (!original) {
+    return; // three の作りが変わった。陰りは切る前の形のままになるが、描画は続ける
+  }
+  pass._renderOverride = function (r, material, ...rest) {
+    if (clipPlanes.length === 0 || material !== pass.normalMaterial) {
+      original.call(this, r, material, ...rest);
+      return;
+    }
+    const capShown = cap.visible;
+    const others = content.children.filter((o) => o !== cap && o.visible);
+    const { autoClear } = r;
+    const { background } = scene;
+    const { autoUpdate } = r.shadowMap;
+    try {
+      floor.visible = false;
+      cap.visible = false;
+      material.clippingPlanes = clipPlanes;
+      original.call(this, r, material, ...rest);
+
+      floor.visible = true;
+      cap.visible = capShown;
+      for (const o of others) o.visible = false;
+      material.clippingPlanes = null;
+      r.autoClear = false;
+      r.shadowMap.autoUpdate = false; // 影は法線の描画では使わない
+      scene.background = null;        // 背景色があると、1 回目に描いた深度まで消される
+      scene.overrideMaterial = material;
+      r.render(scene, camera);
+    } finally {
+      scene.overrideMaterial = null;
+      scene.background = background;
+      r.shadowMap.autoUpdate = autoUpdate;
+      r.autoClear = autoClear;
+      material.clippingPlanes = null;
+      floor.visible = true;
+      cap.visible = capShown;
+      for (const o of others) o.visible = true;
+    }
+  };
+}
 composer.addPass(new OutputPass());
 
 // ---- STL / 3MF の読み込みと配置 ----
@@ -750,6 +819,9 @@ function applyLayerVisibility(notify = true) {
   // glTF の部品の切り替えでは呼ばない（塗りの visible は元のメッシュの表示に連動し、2D の札は applyLayerVisibilityBody が描き直しを予約する）。
   // 読み込み中（loadModel / loadGltfModel の途中）は読み込みの後で modelChanged を呼ぶので知らせない
   if (notify && !gltfModel) {
+    if (section) {
+      updateClipPlanes(); // 隠した部品の切り口も消す
+    }
     marks.modelChanged();
   }
 }
@@ -920,6 +992,7 @@ function applyLook() {
   applyGltfMaterials();
   applyGhostLook(); // 前の版を重ねている間は、今の版の材質を半透明の緑に差し替える（プリセットを切り替えても毎回ここで当て直す）
   applyClipToMaterials(); // 材質が作り直された（プリセットの切り替え・読み込み）後でも断面が外れないように毎回付ける
+  capMat.color.set(capColor(useStlColor));
   // ファイルの材質で描いているときは、色を選ぶ意味がない
   ui.colorBtn.disabled = fileMaterial;
   if (fileMaterial && !ui.colorPanel.hidden) {
@@ -1116,8 +1189,8 @@ ui.lightsReset.addEventListener('click', () =>
 // ---- 断面（軸と位置で切る。at より＋側を切り落とし、−側を残す）----
 // 切るのはモデル（STL の model・重ねる層・glTF の材質）と面の塗りだけ。床・影受け・グリッド・印の線は切らない。
 // three の切り取り平面（材質の clippingPlanes。ワールド座標）で切る。同じ平面を marks.setClip / measure.setClip にも渡す。
-// 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）にも同じ平面を渡して、切り落とした部分が陰りを作らないようにする。
-// 切り口のふたは作らない（中が空洞に見える）
+// 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）も clipGtao で同じように切る。
+// 切り口は sectionCap.ts が面でふさぐ（STL・3MF・STEP / IGES。glTF・基板・前の版を重ねている間は作らず、中が空洞に見える）
 const SECTION_STEP = 0.1;                         // 位置のスライダーの刻み（mm）
 const SECTION_AXIS_INDEX = { x: 0, y: 1, z: 2 } as const;
 let section: Section | null = null;               // いま切っている断面（切っていなければ null）
@@ -1177,14 +1250,84 @@ function syncSectionUi() {
   // 切っているときは「断面」ボタンを押された見た目にして、切っていることに気づけるようにする
   ui.sectionBtn.classList.toggle('sectionOn', !!section);
   ui.sectionBtn.title = section
-    ? `断面で切っている（${section.axis.toUpperCase()} = ${section.at.toFixed(1)} mm より＋側を切り落とし）。押すと設定を開く`
+    ? `断面で切っている（${section.axis.toUpperCase()} = ${section.at.toFixed(1)} mm より＋側を切り落とし）。押すと設定を開く${ui.sectionNote.hidden ? '' : `。${SECTION_NOTE}`}`
     : '軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）';
 }
 
+let capMs = 0;                                    // 前回の切り口の計算にかかった時間
+let capTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 切り口の色。モデルに塗ってある色のどれからも離れているものを候補から選ぶ */
+function capColor(useFileColor: boolean): string {
+  const used = useFileColor && palette
+    ? palette.colors.slice(0, CAP_COMPARE_COLORS).map((c) => look.colorMap?.[c] ?? c)
+    : [look.color];
+  const colors = used.map((c) => new THREE.Color(c));
+  const distance = (hex: string) => {
+    const c = new THREE.Color(hex);
+    return Math.min(...colors.map((u) => Math.hypot(c.r - u.r, c.g - u.g, c.b - u.b)));
+  };
+  return CAP_COLORS.reduce((best, c) => (distance(c) > distance(best) ? c : best));
+}
+
+/**
+ * 切り口（ふた）を作り直す。localPlane は content のローカル座標の平面（null なら消す）。
+ * skip なら計算を省いて切り口なしで切る（重いモデルでスライダーを動かしている間）。
+ * 作れたら 'cut'、平面がモデルの外で何も切り落とさないなら 'outside'、作らないファイル・状態なら 'none'
+ */
+function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outside' | 'none' {
+  cap.geometry.dispose();
+  cap.geometry = new THREE.BufferGeometry();
+  cap.visible = false;
+  ui.sectionNote.hidden = true;
+  const isBoard = layers !== null && !cad; // 層を持つのは基板と STEP / IGES だけ
+  const position = model.geometry.attributes.position;
+  if (!localPlane || !hasModel || gltfModel || isBoard || ghost || !position || skip) {
+    return 'none';
+  }
+  const n = localPlane.normal.toArray();
+  const axis = n.findIndex((c) => Math.abs(c) > 0.5) as 0 | 1 | 2;
+  const keep = n[axis] > 0 ? 1 : -1;
+  const faces = layers?.face ?? null;
+  const input: CapInput = {
+    positions: position.array,
+    index: model.geometry.index?.array ?? null,
+    groupOf: faces && faces.length * 3 === position.count ? faces : null,
+    axis,
+    at: -localPlane.constant * keep,
+    keep,
+    size: radius,
+  };
+  let built: Cap;
+  const started = performance.now();
+  try {
+    built = buildCap(input);
+  } catch (err) {
+    // 切り口は補助の表示。作れなくても、読み込みと断面そのものは続ける
+    log(`断面の切り口を作れませんでした: ${err instanceof Error ? err.message : String(err)}`);
+    return 'none';
+  } finally {
+    capMs = performance.now() - started;
+  }
+  if (!built.cuts) {
+    return 'outside';
+  }
+  ui.sectionNote.hidden = !built.incomplete;
+  if (built.index.length > 0) {
+    const normals = new Float32Array(built.positions.length);
+    for (let i = axis; i < normals.length; i += 3) normals[i] = -keep;
+    cap.geometry.setAttribute('position', new THREE.BufferAttribute(built.positions, 3));
+    cap.geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+    cap.geometry.setIndex(new THREE.BufferAttribute(built.index, 1));
+    cap.visible = true;
+  }
+  return 'cut';
+}
+
 /** CAD の軸の断面 → ワールド座標の平面にして、材質・marks・measure に渡す。content の位置・モデルの置き方が変わるたびに呼ぶ */
-function updateClipPlanes() {
+function updateClipPlanes(skipCap = false) {
   content.updateMatrixWorld(true);
-  const planes: THREE.Plane[] = [];
+  let localPlane: THREE.Plane | null = null;
   if (section) {
     const kind = isGltf ? 'gltf' : 'file';
     const i = SECTION_AXIS_INDEX[section.axis];
@@ -1195,12 +1338,24 @@ function updateClipPlanes() {
     pointCad[i] = section.at;
     const n = new THREE.Vector3(...dirFromCad(normalCad, kind)).normalize();
     const p = new THREE.Vector3(...fromCad(pointCad, kind, axesOrigin));
-    planes.push(new THREE.Plane().setFromNormalAndCoplanarPoint(n, p).applyMatrix4(content.matrixWorld));
+    localPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(n, p);
   }
-  clipPlanes = planes;
+  const capState = updateCap(localPlane, skipCap);
+  // 平面とぴったり同じ高さの面は、切れる・残るが画素ごとにばらつく。描く平面は残す側へわずかにずらして切り口だけを見せ、
+  // 何も切り落とさないときは逆へずらしてモデルの端の面を残す。当たり判定・印の平面は、切り口の上の点を残すよう外へずらす
+  const nudge = radius * CLIP_NUDGE_RATIO;
+  const shifted = (by: number) => {
+    if (!localPlane) {
+      return [];
+    }
+    const plane = localPlane.clone().applyMatrix4(content.matrixWorld);
+    plane.constant += by; // 正なら残す範囲が広がる
+    return [plane];
+  };
+  clipPlanes = shifted(capState === 'cut' ? -nudge : capState === 'outside' ? nudge : 0);
   applyClipToMaterials();
-  marks.setClip(planes.slice());
-  measure.setClip(planes.slice());
+  marks.setClip(shifted(capState === 'none' ? 0 : nudge));
+  measure.setClip(shifted(capState === 'none' ? 0 : nudge));
   requestRaster();
 }
 
@@ -1218,9 +1373,7 @@ function applyClipToMaterials() {
   set(overlayMat);
   set(ghostPrevMat);
   set(ghostCurMat);
-  // gtao.normalMaterial（AO の法線・深度の描画）には付けない。上書き材質は床・影受けも同じ平面で切ってしまい、
-  // X・Y の断面で床の AO に継ぎ目が出る。床だけ隠す方法は GTAOPass に無く（隠せるのは点・線だけ）、隠すと床の接地の陰りも消える。
-  // 代わりに、切り落とした部分が AO にだけ残る（モデルの深度には入る）ことを許す
+  // gtao.normalMaterial（AO の法線・深度の描画）は clipGtao が描くたびに付け外しする
   if (gltfModel) {
     for (const mesh of gltfModel.meshes) {
       for (const m of [mesh.material, mesh.userData.fileMaterial].flat()) {
@@ -1234,13 +1387,14 @@ function applyClipToMaterials() {
 }
 
 /** 断面を切る・動かす・解除する（null）。画面の部品・ViewState・描き直しまでそろえる */
-function setSection(next: Section | null) {
+function setSection(next: Section | null, dragging = false) {
+  clearTimeout(capTimer);
   section = next ? { axis: next.axis, at: roundAt(next.at) } : null;
   if (section) {
     sectionAxis = section.axis;
   }
-  syncSectionUi();
-  updateClipPlanes();
+  updateClipPlanes(dragging && capMs > CAP_SLOW_MS);
+  syncSectionUi(); // 切り口の警告もボタンに出すので、切り口を作った後に
   keepDrawing(); // 影・陰りの描き直しが落ち着くのを撮影が待つ
   scheduleViewSave();
 }
@@ -1272,7 +1426,19 @@ for (const b of ui.sectionAxes) {
     setSection({ axis, at: Number(ui.sectionAt.value) });
   });
 }
-ui.sectionAt.addEventListener('input', () => setSection({ axis: sectionAxis, at: Number(ui.sectionAt.value) }));
+ui.sectionAt.addEventListener('input', () => {
+  const next: Section = { axis: sectionAxis, at: Number(ui.sectionAt.value) };
+  setSection(next, true);
+  if (capMs > CAP_SLOW_MS) {
+    capTimer = setTimeout(() => setSection(next), CAP_SETTLE_MS);
+  }
+});
+// 離したらすぐ仕上げる（省いた切り口を作る）
+ui.sectionAt.addEventListener('change', () => {
+  if (section && capMs > CAP_SLOW_MS) {
+    setSection(section);
+  }
+});
 ui.sectionOff.addEventListener('click', () => setSection(null));
 
 // ---- 前の版（git の前の版を半透明の赤、今の版を半透明の緑で重ねる）----
@@ -1347,6 +1513,7 @@ function clearGhost(relook = true, keepRequest = false) {
     modelMat.needsUpdate = true;
     if (relook) {
       applyLook(); // glTF のメッシュの材質もここで元に戻る（applyGltfMaterials）
+      updateClipPlanes(); // 重ねている間は消していた断面の切り口を戻す
     }
     keepDrawing();
     requestRaster();
@@ -1412,6 +1579,7 @@ async function showGhost(data: Uint8Array, ref: string): Promise<boolean> {
   ghostRequesting = false;
   clearGhostMessage();
   applyLook(); // 今の版の材質を緑にする
+  updateClipPlanes(); // 半透明で見比べる間は、断面の切り口を消す
   updateGhostUi();
   keepDrawing(); // 撮影が落ち着きを待つ
   requestRaster();
