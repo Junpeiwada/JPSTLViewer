@@ -30,6 +30,8 @@ export interface CapInput {
 export interface Cap {
   positions: Float32Array;
   index: Uint32Array;      // 表（切り落とした側を向く面）が反時計回り
+  /** まとまり（部品）ごとの、positions の頂点と index の範囲（end は含まない） */
+  groups: { group: number; vertexStart: number; vertexEnd: number; indexStart: number; indexEnd: number }[];
   cuts: boolean;           // 切り落とす物があるか（平面がモデルの外なら false）
   incomplete: boolean;     // 閉じられない輪郭があり、切り口の一部が正しくないことがある
 }
@@ -121,8 +123,11 @@ export function buildCap(input: CapInput): Cap {
 
   const outPos: number[] = [];
   const outIndex: number[] = [];
+  const outGroups: Cap['groups'] = [];
   let incomplete = false;
-  for (const g of groups.values()) {
+  for (const [group, g] of groups) {
+    const vertexStart = outPos.length / 3;
+    const indexStart = outIndex.length;
     const traced = traceLoops(g.table, g.from, g.to, input.size * JOIN_RATIO);
     incomplete ||= traced.incomplete;
     for (const { outer, holes } of nestLoops(traced.loops, traced.incomplete)) {
@@ -147,8 +152,11 @@ export function buildCap(input: CapInput): Cap {
         outIndex.push(base + a, base + (flip ? c : b), base + (flip ? b : c));
       }
     }
+    if (outIndex.length > indexStart) {
+      outGroups.push({ group, vertexStart, vertexEnd: outPos.length / 3, indexStart, indexEnd: outIndex.length });
+    }
   }
-  return { positions: new Float32Array(outPos), index: new Uint32Array(outIndex), cuts, incomplete };
+  return { positions: new Float32Array(outPos), index: new Uint32Array(outIndex), groups: outGroups, cuts, incomplete };
 }
 
 function cross(a: THREE.Vector2, b: THREE.Vector2, c: THREE.Vector2): number {

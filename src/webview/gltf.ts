@@ -238,6 +238,60 @@ function explain(err: unknown): string {
   return msg;
 }
 
+/**
+ * 断面の切り口を計算するための、表示中の三角形の一覧（space のローカル座標。3 頂点ずつ）と、三角形ごとの部品の番号。
+ * 1 つの立体が材質ごとに別のメッシュに分かれていても輪郭が閉じるよう、メッシュではなく部品でまとめる。
+ * スキン・モーフは変形前の形で数える
+ */
+export function collectTriangles(model: GltfModel, space: THREE.Object3D): { positions: Float32Array; groupOf: Uint32Array } {
+  space.updateMatrixWorld(true);
+  const toSpace = space.matrixWorld.clone().invert();
+  const partIndex = new Map(model.parts.map((p, i) => [p.object, i]));
+  const jobs: { mesh: THREE.Mesh; matrix: THREE.Matrix4; part: number; corners: number }[] = [];
+  let triangles = 0;
+  for (const mesh of model.meshes) {
+    let part = 0;
+    let shown = true;
+    for (let o: THREE.Object3D | null = mesh; o && o !== space; o = o.parent) {
+      shown &&= o.visible;
+      part = partIndex.get(o) ?? part;
+    }
+    const pos = mesh.geometry.attributes.position;
+    if (!shown || !pos) continue;
+    const corners = Math.floor((mesh.geometry.index?.count ?? pos.count) / 3) * 3;
+    const matrix = new THREE.Matrix4().multiplyMatrices(toSpace, mesh.matrixWorld);
+    const instanced = mesh as THREE.InstancedMesh;
+    const copies = instanced.isInstancedMesh ? instanced.count : 1;
+    for (let i = 0; i < copies; i++) {
+      const m = matrix.clone();
+      if (instanced.isInstancedMesh) {
+        const local = new THREE.Matrix4();
+        instanced.getMatrixAt(i, local);
+        m.multiply(local);
+      }
+      jobs.push({ mesh, matrix: m, part, corners });
+      triangles += corners / 3;
+    }
+  }
+  const positions = new Float32Array(triangles * 9);
+  const groupOf = new Uint32Array(triangles);
+  const v = new THREE.Vector3();
+  let t = 0;
+  for (const { mesh, matrix, part, corners } of jobs) {
+    const pos = mesh.geometry.attributes.position;
+    const index = mesh.geometry.index;
+    const mirrored = matrix.determinant() < 0; // 鏡像の変換は面の向きが裏返るので、頂点の順を直す
+    for (let c = 0; c < corners; c += 3, t++) {
+      groupOf[t] = part;
+      for (let k = 0; k < 3; k++) {
+        const corner = c + (mirrored ? 2 - k : k);
+        v.fromBufferAttribute(pos, index ? index.getX(corner) : corner).applyMatrix4(matrix).toArray(positions, t * 9 + k * 3);
+      }
+    }
+  }
+  return { positions, groupOf };
+}
+
 /** 読み込んだ glTF のジオメトリ・材質・テクスチャを捨てる */
 export function disposeGltf(model: GltfModel) {
   const mats = new Set<THREE.Material>();

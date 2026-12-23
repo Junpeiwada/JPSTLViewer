@@ -1728,6 +1728,10 @@ async function checkSectionCap(t) {
 
   const grouped = run([...cube, ...box([10, 0, 0], [20, 10, 10])], { groupOf: new Uint16Array(24).fill(1, 12) });
   t.near(measure(grouped).area, 200, 1e-3, '切り口: 部品ごとに分けて作る');
+  t.ok(grouped.groups.length === 2 && grouped.groups.at(-1).indexEnd === grouped.index.length && grouped.groups.every((g) => {
+    const used = grouped.index.slice(g.indexStart, g.indexEnd);
+    return used.length > 0 && used.every((i) => i >= g.vertexStart && i < g.vertexEnd);
+  }), '切り口: 部品ごとの頂点と三角形の範囲');
   const index = Uint32Array.from({ length: 36 }, (_, i) => i + 36);
   t.near(measure(run([...cube, ...box([20, 0, 0], [25, 10, 10])], { index })).area, 50, 1e-3, '切り口: 隠した部品（index に無い三角形）は塗らない');
 

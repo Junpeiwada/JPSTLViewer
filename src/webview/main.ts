@@ -11,7 +11,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { BACKGROUNDS, DEFAULT_LOOK, FILE_MATERIAL, LIGHTS, Look, MATERIALS, RotateMode, applyMaterial } from './looks';
 import parseWorkerCode from 'parse-worker-code';
 import type { GlbLayers } from './glb';
-import { disposeGltf, loadGltf, type GltfModel } from './gltf';
+import { collectTriangles, disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
 import { buildCap, type Cap, type CapInput } from './sectionCap';
 import { Marks, type ClaudeMark, type Tool, type UserMark } from './marks';
@@ -471,9 +471,8 @@ model.add(overlay);
 
 // 断面の切り口（ふた）。content の子にして、ピン・計測がモデルと同じように当たるようにする
 const capMat = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
-const cap = new THREE.Mesh(new THREE.BufferGeometry(), capMat);
-cap.castShadow = true;
-cap.receiveShadow = true;
+// glTF は部品ごとに 1 つのメッシュ（ピンに部品名を付けるため）、それ以外は全体で 1 つ。メッシュは使い回す（面の印が元のメッシュを覚えているため）
+const cap = new THREE.Group();
 cap.visible = false;
 content.add(cap);
 
@@ -552,6 +551,9 @@ content.add(marks.overlay);
 
 /** 当たった Object3D から、部品パネルの部品名をたどる。部品の無いファイル（STL・3MF・基板・部品 1 つの glTF）は undefined */
 function partNameOf(o: THREE.Object3D): string | undefined {
+  if (typeof o.userData.capPart === 'string') {
+    return o.userData.capPart; // 断面の切り口
+  }
   if (!gltfModel || gltfModel.parts.length < 2) {
     return undefined;
   }
@@ -638,6 +640,7 @@ function clearGltf() {
   }
   disposeGltf(gltfModel);
   gltfModel = null;
+  gltfTriangles = null;
   for (const m of presetMaterials.values()) m.dispose();
   presetMaterials.clear();
 }
@@ -818,11 +821,14 @@ function applyLayerVisibility(notify = true) {
   // STL の層の切り替えはインデックスを張り替えるので、面の塗りを拾い直させる（表示を当てた後に）。
   // glTF の部品の切り替えでは呼ばない（塗りの visible は元のメッシュの表示に連動し、2D の札は applyLayerVisibilityBody が描き直しを予約する）。
   // 読み込み中（loadModel / loadGltfModel の途中）は読み込みの後で modelChanged を呼ぶので知らせない
-  if (notify && !gltfModel) {
+  if (notify) {
     if (section) {
+      gltfTriangles = null;
       updateClipPlanes(); // 隠した部品の切り口も消す
     }
-    marks.modelChanged();
+    if (!gltfModel) {
+      marks.modelChanged();
+    }
   }
 }
 
@@ -992,7 +998,7 @@ function applyLook() {
   applyGltfMaterials();
   applyGhostLook(); // 前の版を重ねている間は、今の版の材質を半透明の緑に差し替える（プリセットを切り替えても毎回ここで当て直す）
   applyClipToMaterials(); // 材質が作り直された（プリセットの切り替え・読み込み）後でも断面が外れないように毎回付ける
-  capMat.color.set(capColor(useStlColor));
+  capMat.color.set(capColor(fileMaterial || useStlColor));
   // ファイルの材質で描いているときは、色を選ぶ意味がない
   ui.colorBtn.disabled = fileMaterial;
   if (fileMaterial && !ui.colorPanel.hidden) {
@@ -1190,7 +1196,7 @@ ui.lightsReset.addEventListener('click', () =>
 // 切るのはモデル（STL の model・重ねる層・glTF の材質）と面の塗りだけ。床・影受け・グリッド・印の線は切らない。
 // three の切り取り平面（材質の clippingPlanes。ワールド座標）で切る。同じ平面を marks.setClip / measure.setClip にも渡す。
 // 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）も clipGtao で同じように切る。
-// 切り口は sectionCap.ts が面でふさぐ（STL・3MF・STEP / IGES。glTF・基板・前の版を重ねている間は作らず、中が空洞に見える）
+// 切り口は sectionCap.ts が面でふさぐ（STL・3MF・STEP / IGES・glTF。基板・前の版を重ねている間は作らず、中が空洞に見える）
 const SECTION_STEP = 0.1;                         // 位置のスライダーの刻み（mm）
 const SECTION_AXIS_INDEX = { x: 0, y: 1, z: 2 } as const;
 let section: Section | null = null;               // いま切っている断面（切っていなければ null）
@@ -1254,20 +1260,47 @@ function syncSectionUi() {
     : '軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）';
 }
 
+/** glTF の表示中の三角形（切っている間だけ覚える。部品の表示を変えたら作り直す） */
+let gltfTriangles: ReturnType<typeof collectTriangles> | null = null;
 let capMs = 0;                                    // 前回の切り口の計算にかかった時間
 let capTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** 切り口の色。モデルに塗ってある色のどれからも離れているものを候補から選ぶ */
 function capColor(useFileColor: boolean): string {
-  const used = useFileColor && palette
-    ? palette.colors.slice(0, CAP_COMPARE_COLORS).map((c) => look.colorMap?.[c] ?? c)
-    : [look.color];
-  const colors = used.map((c) => new THREE.Color(c));
+  let colors = [new THREE.Color(look.color)];
+  if (useFileColor && gltfModel) {
+    // テクスチャ・頂点色は見ない（材質の色だけで比べる）
+    const materials = new Set(gltfModel.meshes.flatMap((m) => m.userData.fileMaterial as THREE.Material | THREE.Material[]));
+    const found = [...materials].map((m) => (m as THREE.MeshStandardMaterial).color).filter((c) => c?.isColor);
+    colors = found.length > 0 ? found : colors;
+  } else if (useFileColor && palette) {
+    colors = palette.colors.slice(0, CAP_COMPARE_COLORS).map((c) => new THREE.Color(look.colorMap?.[c] ?? c));
+  }
   const distance = (hex: string) => {
     const c = new THREE.Color(hex);
     return Math.min(...colors.map((u) => Math.hypot(c.r - u.r, c.g - u.g, c.b - u.b)));
   };
   return CAP_COLORS.reduce((best, c) => (distance(c) > distance(best) ? c : best));
+}
+
+/** slot 番目の切り口のメッシュ（無ければ作る）に形を入れて出す。part は glTF の部品名 */
+function placeCap(slot: number, part: string | undefined, positions: Float32Array, index: Uint32Array, axis: number, normal: number) {
+  while (cap.children.length <= slot) {
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), capMat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.visible = false;
+    cap.add(mesh);
+  }
+  const mesh = cap.children[slot] as THREE.Mesh;
+  const normals = new Float32Array(positions.length);
+  for (let i = axis; i < normals.length; i += 3) normals[i] = normal;
+  mesh.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  mesh.geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  mesh.geometry.setIndex(new THREE.BufferAttribute(index, 1));
+  mesh.userData.capPart = part;
+  mesh.visible = true;
+  cap.visible = true;
 }
 
 /**
@@ -1276,23 +1309,26 @@ function capColor(useFileColor: boolean): string {
  * 作れたら 'cut'、平面がモデルの外で何も切り落とさないなら 'outside'、作らないファイル・状態なら 'none'
  */
 function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outside' | 'none' {
-  cap.geometry.dispose();
-  cap.geometry = new THREE.BufferGeometry();
   cap.visible = false;
+  for (const mesh of cap.children as THREE.Mesh[]) {
+    mesh.geometry.dispose();
+    mesh.geometry = new THREE.BufferGeometry();
+    mesh.visible = false;
+  }
+  if (!localPlane) {
+    gltfTriangles = null;
+  }
   ui.sectionNote.hidden = true;
   const isBoard = layers !== null && !cad; // 層を持つのは基板と STEP / IGES だけ
   const position = model.geometry.attributes.position;
-  if (!localPlane || !hasModel || gltfModel || isBoard || ghost || !position || skip) {
+  if (!localPlane || !hasModel || isBoard || ghost || !(gltfModel || position) || skip) {
     return 'none';
   }
   const n = localPlane.normal.toArray();
   const axis = n.findIndex((c) => Math.abs(c) > 0.5) as 0 | 1 | 2;
   const keep = n[axis] > 0 ? 1 : -1;
   const faces = layers?.face ?? null;
-  const input: CapInput = {
-    positions: position.array,
-    index: model.geometry.index?.array ?? null,
-    groupOf: faces && faces.length * 3 === position.count ? faces : null,
+  const plane: Pick<CapInput, 'axis' | 'at' | 'keep' | 'size'> = {
     axis,
     at: -localPlane.constant * keep,
     keep,
@@ -1301,6 +1337,18 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
   let built: Cap;
   const started = performance.now();
   try {
+    let input: CapInput;
+    if (gltfModel) {
+      gltfTriangles ??= collectTriangles(gltfModel, content);
+      input = { ...gltfTriangles, index: null, ...plane };
+    } else {
+      input = {
+        positions: position.array,
+        index: model.geometry.index?.array ?? null,
+        groupOf: faces && faces.length * 3 === position.count ? faces : null,
+        ...plane,
+      };
+    }
     built = buildCap(input);
   } catch (err) {
     // 切り口は補助の表示。作れなくても、読み込みと断面そのものは続ける
@@ -1313,13 +1361,20 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
     return 'outside';
   }
   ui.sectionNote.hidden = !built.incomplete;
-  if (built.index.length > 0) {
-    const normals = new Float32Array(built.positions.length);
-    for (let i = axis; i < normals.length; i += 3) normals[i] = -keep;
-    cap.geometry.setAttribute('position', new THREE.BufferAttribute(built.positions, 3));
-    cap.geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-    cap.geometry.setIndex(new THREE.BufferAttribute(built.index, 1));
-    cap.visible = true;
+  if (gltfModel) {
+    const { parts } = gltfModel;
+    for (const g of built.groups) {
+      placeCap(
+        g.group,
+        parts.length >= 2 ? parts[g.group]?.label : undefined,
+        built.positions.slice(g.vertexStart * 3, g.vertexEnd * 3),
+        built.index.slice(g.indexStart, g.indexEnd).map((i) => i - g.vertexStart),
+        axis,
+        -keep,
+      );
+    }
+  } else if (built.index.length > 0) {
+    placeCap(0, undefined, built.positions, built.index, axis, -keep);
   }
   return 'cut';
 }
