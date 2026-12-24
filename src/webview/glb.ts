@@ -20,6 +20,11 @@ export interface GlbLayers {
   list: GlbLayer[];               // 表示する順（上から）。三角形が 1 つ以上ある層だけ
   face: Uint8Array | Uint16Array; // 本体の三角形ごとの層の番号（list の添字）
   overlayFace: Uint8Array | Uint16Array | null; // 重ねる層の三角形ごとの層の番号（overlay が null なら null）
+  /** 断面の切り口を作る単位（閉じた立体のまとまり）。基板だけが持つ */
+  solids?: {
+    face: Uint32Array;            // 本体の三角形ごとの立体の番号
+    layer: number[];              // 立体ごとの層の番号（list の添字）。この層を隠すと切り口も出さない
+  };
 }
 
 /** 本体（ThreeMfMesh）と、BLEND の材質だけを集めた重ねる層。重ねる層の faceColor も本体と同じ colors の番号を指す */
@@ -204,9 +209,10 @@ export function parseGlb(data: Uint8Array): GlbMesh {
 
   // 出力は可変長なので、まず塊ごとに集めて最後に連結する
   // kinds は塊ごとの種別（K_*）
-  interface Layer { chunks: Float32Array[]; faceChunks: number[]; kinds: number[]; triangles: number }
-  const body: Layer = { chunks: [], faceChunks: [], kinds: [], triangles: 0 }; // faceChunks は塊ごとの [色番号, 三角形数] の並び
-  const over: Layer = { chunks: [], faceChunks: [], kinds: [], triangles: 0 };
+  // nodes は塊ごとの元のノードの番号
+  interface Layer { chunks: Float32Array[]; faceChunks: number[]; kinds: number[]; nodes: number[]; triangles: number }
+  const body: Layer = { chunks: [], faceChunks: [], kinds: [], nodes: [], triangles: 0 }; // faceChunks は塊ごとの [色番号, 三角形数] の並び
+  const over: Layer = { chunks: [], faceChunks: [], kinds: [], nodes: [], triangles: 0 };
   const overAlpha = new Map<number, number>(); // BLEND 材質ごとの alpha（キーは材質番号）
   // BLEND 材質ごとの三角形数
   const overAlphaTris = new Map<number, number>();
@@ -222,7 +228,7 @@ export function parseGlb(data: Uint8Array): GlbMesh {
     return Math.max(r, g, b) - Math.min(r, g, b) < 0.1 ? K_HOLE : K_COPPER;
   };
 
-  const emit = (prim: GltfPrimitive, m: number[], inPart: boolean) => {
+  const emit = (prim: GltfPrimitive, m: number[], inPart: boolean, ni: number) => {
     if ((prim.mode ?? 4) !== 4) return;
     const posIdx = prim.attributes?.POSITION;
     if (posIdx === undefined) return;
@@ -265,6 +271,7 @@ export function parseGlb(data: Uint8Array): GlbMesh {
       out[i * 3 + 2] = wy * 1000;
     }
     layer.chunks.push(out);
+    layer.nodes.push(ni);
     layer.kinds.push(inPart ? K_PART : materialKind(mat));
     layer.faceChunks.push(materialColor(prim.material), tris);
     layer.triangles += tris;
@@ -289,7 +296,7 @@ export function parseGlb(data: Uint8Array): GlbMesh {
     if (node.mesh !== undefined) {
       const mesh = meshes[node.mesh];
       if (!mesh) throw new Error('存在しないメッシュを参照しています');
-      for (const prim of mesh.primitives ?? []) emit(prim, m, part);
+      for (const prim of mesh.primitives ?? []) emit(prim, m, part, ni);
     }
     for (const c of node.children ?? []) visit(c, m, depth + 1, part);
   };
@@ -339,7 +346,7 @@ export function parseGlb(data: Uint8Array): GlbMesh {
 
 // 三角形ごとに層の番号を付ける。表・裏は板の厚みの中央より上かどうか、銅は高さの固まりで分ける
 function assignLayers(
-  body: { chunks: Float32Array[]; kinds: number[] },
+  body: { chunks: Float32Array[]; kinds: number[]; nodes: number[] },
   over: { chunks: Float32Array[]; kinds: number[] } | null,
 ): GlbLayers {
   const sets = over ? [body, over] : [body];
@@ -447,5 +454,45 @@ function assignLayers(
   }
   for (let i = 0; i < faceRank.length; i++) faceRank[i] = toIndex[faceRank[i]];
   if (overRank) for (let i = 0; i < overRank.length; i++) overRank[i] = toIndex[overRank[i]];
-  return { list, face: faceRank, overlayFace: overRank };
+  return { list, face: faceRank, overlayFace: overRank, solids: findSolids(body, faceRank, list) };
+}
+
+/**
+ * 切り口を作る単位に分ける。KiCad は部品 1 個、または同じ種類の立体（配線・パッド・ビア・板など）を 1 つのノードにまとめるので、
+ * ノードと層の組なら輪郭が閉じる。ただし板を貫くビアは 1 つの立体が表の銅・穴・裏の銅の層に分かれるので、
+ * 「穴・ビア」の三角形があるノードは分けずに全体を「穴・ビア」とみなす
+ */
+function findSolids(
+  body: { chunks: Float32Array[]; nodes: number[] }, face: Uint8Array, list: GlbLayer[],
+): NonNullable<GlbLayers['solids']> {
+  const holes = list.findIndex((l) => l.key === 'holes');
+  const eachChunk = (fn: (node: number, start: number, end: number) => void) => {
+    let start = 0;
+    body.chunks.forEach((c, k) => {
+      const end = start + c.length / 9;
+      fn(body.nodes[k], start, end);
+      start = end;
+    });
+  };
+  const through = new Set<number>();
+  eachChunk((node, start, end) => {
+    if (holes >= 0 && !through.has(node) && face.subarray(start, end).includes(holes)) through.add(node);
+  });
+  const out = new Uint32Array(face.length);
+  const layer: number[] = [];
+  const ids = new Map<number, number>();
+  eachChunk((node, start, end) => {
+    for (let t = start; t < end; t++) {
+      const l = through.has(node) ? holes : face[t];
+      const key = node * 256 + l; // 層は 255 まで
+      let id = ids.get(key);
+      if (id === undefined) {
+        id = layer.length;
+        ids.set(key, id);
+        layer.push(l);
+      }
+      out[t] = id;
+    }
+  });
+  return { face: out, layer };
 }

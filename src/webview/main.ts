@@ -10,7 +10,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { BACKGROUNDS, DEFAULT_LOOK, FILE_MATERIAL, LIGHTS, Look, MATERIALS, RotateMode, applyMaterial } from './looks';
 import parseWorkerCode from 'parse-worker-code';
-import type { GlbLayers } from './glb';
+import type { GlbLayer, GlbLayers } from './glb';
 import { collectTriangles, disposeGltf, loadGltf, type GltfModel } from './gltf';
 import { Measure } from './measure';
 import { buildCap, type Cap, type CapInput } from './sectionCap';
@@ -471,7 +471,12 @@ model.add(overlay);
 
 // 断面の切り口（ふた）。content の子にして、ピン・計測がモデルと同じように当たるようにする
 const capMat = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0, side: THREE.DoubleSide });
-// glTF は部品ごとに 1 つのメッシュ（ピンに部品名を付けるため）、それ以外は全体で 1 つ。メッシュは使い回す（面の印が元のメッシュを覚えているため）
+// 基板の銅・ビアの切り口。内層の銅は板の中に埋まって切り口が重なるので、手前に寄せて板より上に見せる
+const capMetalMat = capMat.clone();
+capMetalMat.polygonOffset = true;
+capMetalMat.polygonOffsetFactor = -1;
+capMetalMat.polygonOffsetUnits = -4;
+// glTF は部品ごとに 1 つのメッシュ（ピンに部品名を付けるため）、基板は金属とそれ以外の 2 つ、ほかは全体で 1 つ。メッシュは使い回す（面の印が元のメッシュを覚えているため）
 const cap = new THREE.Group();
 cap.visible = false;
 content.add(cap);
@@ -683,6 +688,7 @@ function loadModel(parsed: ParsedModel, fit: boolean) {
   );
   stlHasColors = palette !== null;
   layers = parsed.layers;
+  boardIndex = null;
   applyStlColors();
   buildStlColorRows();
   buildLayerRows();
@@ -824,6 +830,7 @@ function applyLayerVisibility(notify = true) {
   if (notify) {
     if (section) {
       gltfTriangles = null;
+      boardIndex = null;
       updateClipPlanes(); // 隠した部品の切り口も消す
     }
     if (!gltfModel) {
@@ -998,7 +1005,9 @@ function applyLook() {
   applyGltfMaterials();
   applyGhostLook(); // 前の版を重ねている間は、今の版の材質を半透明の緑に差し替える（プリセットを切り替えても毎回ここで当て直す）
   applyClipToMaterials(); // 材質が作り直された（プリセットの切り替え・読み込み）後でも断面が外れないように毎回付ける
-  capMat.color.set(capColor(fileMaterial || useStlColor));
+  const capHex = capColor(fileMaterial || useStlColor);
+  capMat.color.set(capHex);
+  capMetalMat.color.set(capColor(fileMaterial || useStlColor, capHex));
   // ファイルの材質で描いているときは、色を選ぶ意味がない
   ui.colorBtn.disabled = fileMaterial;
   if (fileMaterial && !ui.colorPanel.hidden) {
@@ -1196,7 +1205,7 @@ ui.lightsReset.addEventListener('click', () =>
 // 切るのはモデル（STL の model・重ねる層・glTF の材質）と面の塗りだけ。床・影受け・グリッド・印の線は切らない。
 // three の切り取り平面（材質の clippingPlanes。ワールド座標）で切る。同じ平面を marks.setClip / measure.setClip にも渡す。
 // 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）も clipGtao で同じように切る。
-// 切り口は sectionCap.ts が面でふさぐ（STL・3MF・STEP / IGES・glTF。基板・前の版を重ねている間は作らず、中が空洞に見える）
+// 切り口は sectionCap.ts が面でふさぐ（前の版を重ねている間は作らず、中が空洞に見える）
 const SECTION_STEP = 0.1;                         // 位置のスライダーの刻み（mm）
 const SECTION_AXIS_INDEX = { x: 0, y: 1, z: 2 } as const;
 let section: Section | null = null;               // いま切っている断面（切っていなければ null）
@@ -1262,11 +1271,13 @@ function syncSectionUi() {
 
 /** glTF の表示中の三角形（切っている間だけ覚える。部品の表示を変えたら作り直す） */
 let gltfTriangles: ReturnType<typeof collectTriangles> | null = null;
+/** 基板で切り口を作る三角形の頂点番号（切っている間だけ覚える。層の表示を変えたら作り直す） */
+let boardIndex: Uint32Array | null = null;
 let capMs = 0;                                    // 前回の切り口の計算にかかった時間
 let capTimer: ReturnType<typeof setTimeout> | undefined;
 
-/** 切り口の色。モデルに塗ってある色のどれからも離れているものを候補から選ぶ */
-function capColor(useFileColor: boolean): string {
+/** 切り口の色。モデルに塗ってある色のどれからも離れているものを候補から選ぶ。except は使わない候補 */
+function capColor(useFileColor: boolean, except?: string): string {
   let colors = [new THREE.Color(look.color)];
   if (useFileColor && gltfModel) {
     // テクスチャ・頂点色は見ない（材質の色だけで比べる）
@@ -1280,11 +1291,49 @@ function capColor(useFileColor: boolean): string {
     const c = new THREE.Color(hex);
     return Math.min(...colors.map((u) => Math.hypot(c.r - u.r, c.g - u.g, c.b - u.b)));
   };
-  return CAP_COLORS.reduce((best, c) => (distance(c) > distance(best) ? c : best));
+  return CAP_COLORS.filter((c) => c !== except).reduce((best, c) => (distance(c) > distance(best) ? c : best));
+}
+
+/** 層を隠していない立体の三角形を集める。シルクは厚みがなく輪郭が閉じないので除く（レジストは本体に入っていない） */
+function collectBoard(list: GlbLayer[], solids: NonNullable<GlbLayers['solids']>): Uint32Array {
+  const shown = solids.layer.map((l) => !list[l].key.startsWith('silk') && !isLayerHidden(list[l].key));
+  const { face } = solids;
+  let n = 0;
+  for (let t = 0; t < face.length; t++) if (shown[face[t]]) n += 3;
+  const index = new Uint32Array(n);
+  let o = 0;
+  for (let t = 0; t < face.length; t++) {
+    if (shown[face[t]]) {
+      index[o++] = t * 3;
+      index[o++] = t * 3 + 1;
+      index[o++] = t * 3 + 2;
+    }
+  }
+  return index;
+}
+
+/** 基板の切り口を、金属（銅・ビア・パッド）とそれ以外の 2 つのメッシュにまとめて置く */
+function placeBoardCaps(built: Cap, list: GlbLayer[], solids: NonNullable<GlbLayers['solids']>, axis: number, normal: number) {
+  const isMetal = (group: number) => /^(cu|holes)/.test(list[solids.layer[group]].key);
+  [false, true].forEach((metal, slot) => {
+    const groups = built.groups.filter((g) => isMetal(g.group) === metal);
+    const index = new Uint32Array(groups.reduce((sum, g) => sum + g.indexEnd - g.indexStart, 0));
+    const positions = new Float32Array(groups.reduce((sum, g) => sum + g.vertexEnd - g.vertexStart, 0) * 3);
+    let vo = 0;
+    let io = 0;
+    for (const g of groups) {
+      positions.set(built.positions.subarray(g.vertexStart * 3, g.vertexEnd * 3), vo * 3);
+      for (let i = g.indexStart; i < g.indexEnd; i++) index[io++] = built.index[i] - g.vertexStart + vo;
+      vo += g.vertexEnd - g.vertexStart;
+    }
+    if (index.length > 0) {
+      placeCap(slot, undefined, positions, index, axis, normal, metal ? capMetalMat : capMat);
+    }
+  });
 }
 
 /** slot 番目の切り口のメッシュ（無ければ作る）に形を入れて出す。part は glTF の部品名 */
-function placeCap(slot: number, part: string | undefined, positions: Float32Array, index: Uint32Array, axis: number, normal: number) {
+function placeCap(slot: number, part: string | undefined, positions: Float32Array, index: Uint32Array, axis: number, normal: number, material = capMat) {
   while (cap.children.length <= slot) {
     const mesh = new THREE.Mesh(new THREE.BufferGeometry(), capMat);
     mesh.castShadow = true;
@@ -1298,6 +1347,7 @@ function placeCap(slot: number, part: string | undefined, positions: Float32Arra
   mesh.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   mesh.geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   mesh.geometry.setIndex(new THREE.BufferAttribute(index, 1));
+  mesh.material = material;
   mesh.userData.capPart = part;
   mesh.visible = true;
   cap.visible = true;
@@ -1317,17 +1367,18 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
   }
   if (!localPlane) {
     gltfTriangles = null;
+    boardIndex = null;
   }
   ui.sectionNote.hidden = true;
-  const isBoard = layers !== null && !cad; // 層を持つのは基板と STEP / IGES だけ
   const position = model.geometry.attributes.position;
-  if (!localPlane || !hasModel || isBoard || ghost || !(gltfModel || position) || skip) {
+  if (!localPlane || !hasModel || ghost || !(gltfModel || position) || skip) {
     return 'none';
   }
   const n = localPlane.normal.toArray();
   const axis = n.findIndex((c) => Math.abs(c) > 0.5) as 0 | 1 | 2;
   const keep = n[axis] > 0 ? 1 : -1;
-  const faces = layers?.face ?? null;
+  const solids = layers?.solids ?? null; // 基板だけが持つ
+  const faces = solids?.face ?? layers?.face ?? null;
   const plane: Pick<CapInput, 'axis' | 'at' | 'keep' | 'size'> = {
     axis,
     at: -localPlane.constant * keep,
@@ -1341,6 +1392,9 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
     if (gltfModel) {
       gltfTriangles ??= collectTriangles(gltfModel, content);
       input = { ...gltfTriangles, index: null, ...plane };
+    } else if (layers && solids && solids.face.length * 3 === position.count) {
+      boardIndex ??= collectBoard(layers.list, solids);
+      input = { positions: position.array, index: boardIndex, groupOf: solids.face, ...plane };
     } else {
       input = {
         positions: position.array,
@@ -1373,6 +1427,8 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
         -keep,
       );
     }
+  } else if (layers && solids) {
+    placeBoardCaps(built, layers.list, solids, axis, -keep);
   } else if (built.index.length > 0) {
     placeCap(0, undefined, built.positions, built.index, axis, -keep);
   }

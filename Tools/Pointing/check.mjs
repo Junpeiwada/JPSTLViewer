@@ -1754,6 +1754,67 @@ async function checkSectionCap(t) {
   t.ok(!joined.incomplete && Math.abs(measure(joined).area - 100) < 0.1, '切り口: 小さな隙間はつないで閉じる');
 }
 
+/** 基板の GLB: 層を分ける番号とは別に、切り口を作る立体の番号が付き、板もビアも閉じる */
+async function checkBoardCap(t) {
+  const { buildCap } = await bundleImport('src/webview/sectionCap.ts');
+  const { parseGlb } = await bundleImport('src/webview/glb.ts');
+  /** CAD の mm・Z 上の直方体を、GLB の m・Y 上の三角形にする */
+  const box = ([x0, y0, z0], [x1, y1, z1]) => {
+    const p = (i) => [(i & 1 ? x1 : x0) / 1000, (i & 4 ? z1 : z0) / 1000, -(i & 2 ? y1 : y0) / 1000];
+    const quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
+    return quads.flatMap(([a, b, c, d]) => [p(a), p(b), p(c), p(a), p(c), p(d)]).flat();
+  };
+  const nodes = [
+    { name: '=>board', material: 0, tris: box([0, 0, 0], [10, 10, 1.5]) },
+    { name: '=>track', material: 1, tris: [...box([1, 1, 1.5], [3, 9, 1.535]), ...box([1, 1, -0.035], [3, 9, 0])] },
+    { name: '=>via', material: 1, tris: box([5, 1, -0.035], [6, 9, 1.535]) },
+    { name: 'R1', material: 0, tris: box([7, 1, 1.6], [9, 9, 3]) },
+  ];
+  const bin = Buffer.from(new Float32Array(nodes.flatMap((n) => n.tris)).buffer);
+  let offset = 0;
+  const bufferViews = nodes.map((n) => {
+    const view = { buffer: 0, byteOffset: offset, byteLength: n.tris.length * 4 };
+    offset += view.byteLength;
+    return view;
+  });
+  const pbr = (baseColorFactor, metallicFactor) => ({ pbrMetallicRoughness: { baseColorFactor, metallicFactor } });
+  const json = JSON.stringify({
+    asset: { version: '2.0' },
+    scenes: [{ nodes: nodes.map((_, i) => i) }],
+    nodes: nodes.map((n, i) => ({ name: n.name, mesh: i })),
+    meshes: nodes.map((n, i) => ({ primitives: [{ attributes: { POSITION: i }, material: n.material }] })),
+    materials: [pbr([0.1, 0.3, 0.1, 1], 0), pbr([0.7, 0.6, 0, 1], 1)],
+    accessors: nodes.map((n, i) => ({ bufferView: i, componentType: 5126, count: n.tris.length / 3, type: 'VEC3' })),
+    bufferViews,
+    buffers: [{ byteLength: bin.length }],
+  });
+  const text = Buffer.from(json.padEnd(Math.ceil(json.length / 4) * 4));
+  const u32 = (...v) => Buffer.from(new Uint32Array(v).buffer);
+  const glb = Buffer.concat([
+    u32(0x46546c67, 2, 28 + text.length + bin.length, text.length, 0x4e4f534a), text, u32(bin.length, 0x004e4942), bin,
+  ]);
+  const { positions, layers } = parseGlb(new Uint8Array(glb));
+  const { solids } = layers;
+  const keys = solids.layer.map((l) => layers.list[l].key);
+  t.ok(JSON.stringify([...keys].sort()) === JSON.stringify(['board', 'cuB', 'cuF', 'holes', 'parts']), `基板の切り口: 立体の分け方（${keys}）`);
+  const viaLayers = new Set(layers.face.subarray(36, 48));
+  t.ok(viaLayers.size > 1 && new Set(solids.face.subarray(36, 48)).size === 1, '基板の切り口: 層が分かれるビアも 1 つの立体');
+  const cap = buildCap({ positions, index: null, groupOf: solids.face, axis: 1, at: 5, keep: -1, size: 10 });
+  t.ok(!cap.incomplete && cap.groups.length === 5, '基板の切り口: 板・銅・ビア・部品がどれも閉じる');
+  const area = (key) => {
+    const g = cap.groups.find((x) => keys[x.group] === key);
+    let sum = 0;
+    for (let i = g.indexStart; i < g.indexEnd; i += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => cap.positions.subarray(cap.index[i + k] * 3, cap.index[i + k] * 3 + 3));
+      sum += Math.abs((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0])) / 2;
+    }
+    return sum;
+  };
+  t.near(area('board'), 15, 1e-3, '基板の切り口: 板の面積');
+  t.near(area('cuF'), 0.07, 1e-4, '基板の切り口: 表の銅の面積');
+  t.near(area('holes'), 1.57, 1e-3, '基板の切り口: ビアの面積');
+}
+
 // ===== 実行 ============================================================
 
 async function main() {
@@ -1765,6 +1826,7 @@ async function main() {
   await checkNote(t);
   await checkPointing(t);
   await checkSectionCap(t);
+  await checkBoardCap(t);
   console.log(t.failed === 0 ? `全 ${t.total} 件 OK` : `${t.failed} 件 NG（全 ${t.total} 件）`);
   process.exit(t.failed === 0 ? 0 : 1);
 }

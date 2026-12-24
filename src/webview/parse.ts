@@ -102,6 +102,7 @@ export function transferables(p: ParsedModel): ArrayBuffer[] {
   }
   add(p.layers?.face);
   add(p.layers?.overlayFace);
+  add(p.layers?.solids?.face);
   return [...set];
 }
 
