@@ -268,11 +268,88 @@ body[data-theme='dark'] {
   border-color: var(--fg);
 }
 
-#sectionPanel label {
+#sectionRow {
   display: grid;
-  grid-template-columns: 2.5em 140px 5.5em;
+  grid-template-columns: 2.5em 180px;
   align-items: center;
-  gap: 6px;
+  gap: 4px 6px;
+}
+
+#sectionRow output {
+  grid-column: 2;
+}
+
+/* 両端につまみのあるスライダー。同じ大きさの input を 2 つ重ね、線と残る範囲の帯は下に描く */
+#sectionRange {
+  --thumb: 14px; /* main.ts の SECTION_THUMB_PX と同じ値 */
+  position: relative;
+  height: 18px;
+}
+
+#sectionRange::before,
+#sectionRange::after {
+  content: '';
+  position: absolute;
+  top: 7px;
+  height: 4px;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+#sectionRange::before {
+  left: 0;
+  right: 0;
+  background: var(--border);
+}
+
+/* --from・--at は 0〜100。つまみの中心は、両端からつまみの半分ずつ内側を動く */
+#sectionRange::after {
+  left: calc(var(--thumb) / 2 + (100% - var(--thumb)) * var(--from, 0) / 100);
+  right: calc(var(--thumb) / 2 + (100% - var(--thumb)) * (100 - var(--at, 100)) / 100);
+  background: var(--fg);
+}
+
+#sectionRange input {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+#sectionRange.fromOnTop #sectionFrom {
+  z-index: 2;
+}
+
+#sectionRange input::-webkit-slider-runnable-track {
+  height: 100%;
+  background: transparent;
+}
+
+#sectionRange input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  width: var(--thumb);
+  height: var(--thumb);
+  margin-top: 2px;
+  border-radius: 50%;
+  background: var(--fg);
+  box-shadow: 0 0 0 2px var(--panel);
+  cursor: ew-resize;
+}
+
+#sectionRange input:focus {
+  outline: none;
+}
+
+#sectionRange input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
 }
 
 #sectionPanel output {

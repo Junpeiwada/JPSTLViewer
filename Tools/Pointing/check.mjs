@@ -811,6 +811,8 @@ async function checkNote(t) {
   t.ok(head.includes('camera: pos=[100.13, -200, 50] target=[0, 0, 0] up=[0, 0, 1]'), 'camera の数値を小数 2 桁に丸める');
   t.ok(head.includes('\nhidden: 底板, 基板\n'), 'hidden は見えていない部品名だけ');
   t.ok(head.includes('\nsection: axis=z at=12.35'), 'section があれば 1 行（2 桁に丸める）');
+  t.ok(formatNote({ ...base, section: { axis: 'x', at: 20, from: 5 } }).includes('\nsection: axis=x at=20 from=5（from〜at'), 'section: 両側から切ったら from と at');
+  t.ok(formatNote({ ...base, section: { axis: 'x', at: null, from: 5 } }).includes('\nsection: axis=x from=5（from より−側'), 'section: −側だけ切ったら from だけ');
   t.ok(head.includes('## 印\n（なし）'), '印が無いときは（なし）');
   t.ok(!head.includes('## 全体への指示'), '全体への指示が空なら節を出さない');
   const plain = formatNote({ ...base, kind: 'file' });
@@ -922,6 +924,7 @@ async function checkNote(t) {
   t.ok(sanitizeParts([{ name: 'a', visible: true }, { name: 1, visible: true }, { name: 'b' }, null]).length === 1, '部品の表示状態: 壊れた要素を捨てる');
   t.ok(sanitizeCamera({ pos: [1, 2, 3], target: [0, 0, 0], up: [0, 0, 1] })?.pos[0] === 1 && sanitizeCamera({ pos: [1, 2], target: [0, 0, 0], up: [0, 0, 1] }) === undefined && sanitizeCamera(null) === undefined, '視点: 壊れていたら undefined');
   t.ok(sanitizeSection({ axis: 'y', at: 3 })?.axis === 'y' && sanitizeSection({ axis: 'w', at: 3 }) === null && sanitizeSection(undefined) === null && sanitizeSection({ axis: 'x', at: NaN }) === null, '断面: 壊れていたら null');
+  t.ok(sanitizeSection({ axis: 'y', at: null, from: 3 })?.from === 3 && sanitizeSection({ axis: 'y', at: 9, from: 3 })?.at === 9 && sanitizeSection({ axis: 'y', at: null, from: null }) === null && sanitizeSection({ axis: 'y', at: 9, from: 'a' }) === null, '断面: from（下側）も受け、どちらも無ければ null');
 }
 
 // ===== pointing.ts の純関数（vscode は空に差し替えて束ねる） =================
@@ -972,6 +975,9 @@ async function checkPointing(t) {
     { op: 'face', at: [1, 2, 3], normal: [0, 0, 1], text: 'ここ' },
     { op: 'section', axis: 'z', at: 5 },
     { op: 'section', axis: 'x', at: null },
+    { op: 'section', axis: 'x', at: 5, from: 1 },
+    { op: 'section', axis: 'x', at: null, from: 1 },
+    { op: 'section', axis: 'x', at: 5, from: null },
     { op: 'ghost', ref: 'HEAD' },
     { op: 'ghost', ref: null },
     { op: 'marks', set: [{ kind: 'face', at: [1, 2, 3] }, { kind: 'face', at: [1, 2, 3], normal: [0, 0, 1], text: 'あ'.repeat(1000) }] },
@@ -1001,6 +1007,8 @@ async function checkPointing(t) {
     [{ op: 'section', axis: 'w', at: 1 }, 'axis'],
     [{ op: 'section', axis: 'x' }, 'at'],
     [{ op: 'section', axis: 'x', at: Infinity }, 'at'],
+    [{ op: 'section', axis: 'x', at: 5, from: '1' }, 'from'],
+    [{ op: 'section', axis: 'x', at: 5, from: 5 }, 'from'],
     [{ op: 'ghost' }, 'ref'],
     [{ op: 'ghost', ref: 5 }, 'ref'],
     [{ op: 'explode' }, '知らない命令'],

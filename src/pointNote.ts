@@ -38,7 +38,8 @@ export interface PartState {
   visible: boolean;
 }
 
-export type SectionState = { axis: 'x' | 'y' | 'z'; at: number } | null;
+/** at より＋側と from より−側を切り落とす（null・無しの側は切らない） */
+export type SectionState = { axis: 'x' | 'y' | 'z'; at: number | null; from?: number | null } | null;
 
 export interface NoteData {
   file: string;
@@ -182,7 +183,12 @@ export function formatNote(data: NoteData): string {
     lines.push(`hidden: ${hidden.join(', ')}`);
   }
   if (data.section) {
-    lines.push(`section: axis=${data.section.axis} at=${num(data.section.at)}（この面で切って見ている）`);
+    const { axis, at } = data.section;
+    const from = data.section.from ?? null;
+    // at を先に書く（3DPrint の pointing_kit.py が「axis=… at=…」の並びで読む）
+    const values = `${at === null ? '' : ` at=${num(at)}`}${from === null ? '' : ` from=${num(from)}`}`;
+    const kept = from === null ? 'at より＋側を切り落として' : at === null ? 'from より−側を切り落として' : 'from〜at の間だけを残して';
+    lines.push(`section: axis=${axis}${values}（${kept}見ている）`);
   }
   lines.push('', '## 印');
   if (data.marks.length === 0) {
@@ -308,6 +314,9 @@ export function sanitizeCamera(raw: unknown): CameraCad | undefined {
 
 /** 断面。無い・壊れていたら null */
 export function sanitizeSection(raw: unknown): SectionState {
-  if (!isObj(raw) || !isNum(raw.at)) return null;
-  return raw.axis === 'x' || raw.axis === 'y' || raw.axis === 'z' ? { axis: raw.axis, at: raw.at } : null;
+  if (!isObj(raw)) return null;
+  const at = raw.at ?? null;
+  const from = raw.from ?? null;
+  if ((at !== null && !isNum(at)) || (from !== null && !isNum(from)) || (at === null && from === null)) return null;
+  return raw.axis === 'x' || raw.axis === 'y' || raw.axis === 'z' ? { axis: raw.axis, at, from } : null;
 }

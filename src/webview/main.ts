@@ -44,8 +44,8 @@ interface ViewState {
   section?: Section | null; // 断面（CAD の軸・mm）。描き込みと同じ扱いで、ファイルの長さが変わっても捨てない
 }
 
-/** 断面。axis は CAD の軸、at は mm。at より＋側を切り落とす（−側が残る） */
-interface Section { axis: 'x' | 'y' | 'z'; at: number }
+/** 断面。axis は CAD の軸、at・from は mm。at より＋側と from より−側を切り落とす（from〜at が残る）。null の側は切らない（両方 null にはしない） */
+interface Section { axis: 'x' | 'y' | 'z'; at: number | null; from: number | null }
 const VIEW_SAVE_DELAY_MS = 300;
 // コンテキストを失ってからこの時間内に戻らなければ、webview を作り直してもらう
 const CONTEXT_RESTORE_WAIT_MS = 3000;
@@ -98,7 +98,7 @@ document.body.insertAdjacentHTML(
   <button id="fit" title="全体が収まる視点に戻す（F）">全体表示</button>
   <button id="rotateMode"></button>
   <button id="lightsBtn" title="ライトの強さを調整する">ライト</button>
-  <button id="sectionBtn" title="軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）">断面</button>
+  <button id="sectionBtn" title="軸と範囲を決めてモデルを切り、中を見る（範囲の外を切り落とす）">断面</button>
   <button id="ghostBtn" title="git の前の版（HEAD）を半透明の赤、今の版を半透明の緑で重ねて、変わった所を見る。もう一度押すと消す" disabled>前の版</button>
   <button id="measureBtn" title="クリックした 2 点の間の長さを測る（M）。頂点の近くは頂点に吸着、Alt を押しながらで吸着しない">計測</button>
   <button id="measureClear" title="計測の線をすべて消す（Esc）" hidden>計測を消す</button>
@@ -123,7 +123,14 @@ document.body.insertAdjacentHTML(
     <button data-axis="y" title="Y 軸に垂直な面で切る">Y</button>
     <button data-axis="z" title="Z 軸に垂直な面で切る">Z</button>
   </div>
-  <label title="切る位置（CAD の軸の値・mm）。この位置より＋側を切り落とす"><span>位置</span><input id="sectionAt" type="range" min="0" max="1" step="0.1"><output id="sectionAtVal"></output></label>
+  <div id="sectionRow" title="見える範囲（CAD の軸の値・mm）。左右のつまみで両側から縮める。端まで戻すとその側は切らない">
+    <span>範囲</span>
+    <div id="sectionRange">
+      <input id="sectionFrom" type="range" min="0" max="1" step="0.1" aria-label="範囲の下端">
+      <input id="sectionAt" type="range" min="0" max="1" step="0.1" aria-label="範囲の上端">
+    </div>
+    <output id="sectionVal"></output>
+  </div>
   <div id="sectionNote" hidden>${SECTION_NOTE}</div>
   <button id="sectionOff" title="断面を解除する（モデル全体を見る）">切らない</button>
 </div>
@@ -170,7 +177,9 @@ const ui = {
   sectionPanel: document.getElementById('sectionPanel') as HTMLElement,
   sectionAxes: Array.from(document.querySelectorAll<HTMLButtonElement>('#sectionAxes button')),
   sectionAt: document.getElementById('sectionAt') as HTMLInputElement,
-  sectionAtVal: document.getElementById('sectionAtVal') as HTMLOutputElement,
+  sectionFrom: document.getElementById('sectionFrom') as HTMLInputElement,
+  sectionRange: document.getElementById('sectionRange') as HTMLElement,
+  sectionVal: document.getElementById('sectionVal') as HTMLOutputElement,
   sectionOff: document.getElementById('sectionOff') as HTMLButtonElement,
   maskRow: document.getElementById('maskRow') as HTMLElement,
   lightsReset: document.getElementById('lightsReset') as HTMLButtonElement,
@@ -1201,12 +1210,13 @@ ui.lightsReset.addEventListener('click', () =>
     camLight: DEFAULT_LOOK.camLight,
   }),
 );
-// ---- 断面（軸と位置で切る。at より＋側を切り落とし、−側を残す）----
+// ---- 断面（軸と範囲で切る。at より＋側と from より−側を切り落とし、間を残す）----
 // 切るのはモデル（STL の model・重ねる層・glTF の材質）と面の塗りだけ。床・影受け・グリッド・印の線は切らない。
 // three の切り取り平面（材質の clippingPlanes。ワールド座標）で切る。同じ平面を marks.setClip / measure.setClip にも渡す。
 // 影は材質の clipShadows で切った後の形に追従させる。AO（GTAO の法線の描画）も clipGtao で同じように切る。
 // 切り口は sectionCap.ts が面でふさぐ（前の版を重ねている間は作らず、中が空洞に見える）
 const SECTION_STEP = 0.1;                         // 位置のスライダーの刻み（mm）
+const SECTION_THUMB_PX = 14;                       // つまみの幅。webview.css の #sectionRange の --thumb と同じ値
 const SECTION_AXIS_INDEX = { x: 0, y: 1, z: 2 } as const;
 let section: Section | null = null;               // いま切っている断面（切っていなければ null）
 let sectionAxis: Section['axis'] = 'z';           // パネルで選んでいる軸（切っていないときも覚える）
@@ -1248,16 +1258,26 @@ function syncSectionUi() {
   let lo = range ? Math.floor(range[0] / SECTION_STEP) * SECTION_STEP : 0;
   let hi = range ? Math.ceil(range[1] / SECTION_STEP) * SECTION_STEP : 1;
   // 復元した断面の位置が新しいモデルの範囲の外でも、スライダーが黙って丸めて断面が跳ばないよう、範囲を位置まで広げる
-  if (section) {
-    lo = Math.min(lo, Math.floor(section.at / SECTION_STEP) * SECTION_STEP);
-    hi = Math.max(hi, Math.ceil(section.at / SECTION_STEP) * SECTION_STEP);
+  for (const v of [section?.from, section?.at]) {
+    if (typeof v === 'number') {
+      lo = Math.min(lo, Math.floor(v / SECTION_STEP) * SECTION_STEP);
+      hi = Math.max(hi, Math.ceil(v / SECTION_STEP) * SECTION_STEP);
+    }
   }
-  ui.sectionAt.min = String(roundAt(lo));
-  ui.sectionAt.max = String(roundAt(hi));
-  // 切っていないときの位置は範囲の真ん中（軸のボタンを押すとそこで切り始める）
-  const at = section ? section.at : roundAt((lo + hi) / 2);
-  ui.sectionAt.value = String(at);
-  ui.sectionAtVal.value = `${at.toFixed(1)} mm`;
+  lo = roundAt(lo);
+  hi = roundAt(hi);
+  // 切っていない側のつまみは端に置く
+  const from = section?.from ?? lo;
+  const at = section?.at ?? hi;
+  for (const [input, v] of [[ui.sectionFrom, from], [ui.sectionAt, at]] as const) {
+    input.min = String(lo);
+    input.max = String(hi);
+    input.value = String(v);
+  }
+  const percent = (v: number) => (hi > lo ? ((v - lo) / (hi - lo)) * 100 : 0);
+  ui.sectionRange.style.setProperty('--from', String(percent(from)));
+  ui.sectionRange.style.setProperty('--at', String(percent(at)));
+  ui.sectionVal.value = `${from.toFixed(1)} 〜 ${at.toFixed(1)} mm`;
   for (const b of ui.sectionAxes) {
     b.classList.toggle('on', b.dataset.axis === axis);
   }
@@ -1265,14 +1285,15 @@ function syncSectionUi() {
   // 切っているときは「断面」ボタンを押された見た目にして、切っていることに気づけるようにする
   ui.sectionBtn.classList.toggle('sectionOn', !!section);
   ui.sectionBtn.title = section
-    ? `断面で切っている（${section.axis.toUpperCase()} = ${section.at.toFixed(1)} mm より＋側を切り落とし）。押すと設定を開く${ui.sectionNote.hidden ? '' : `。${SECTION_NOTE}`}`
-    : '軸と位置を決めてモデルを切り、中を見る（位置より＋側を切り落とす）';
+    ? `断面で切っている（${section.axis.toUpperCase()} = ${ui.sectionVal.value} だけ表示）。押すと設定を開く${ui.sectionNote.hidden ? '' : `。${SECTION_NOTE}`}`
+    : '軸と範囲を決めてモデルを切り、中を見る（範囲の外を切り落とす）';
 }
 
 /** glTF の表示中の三角形（切っている間だけ覚える。部品の表示を変えたら作り直す） */
 let gltfTriangles: ReturnType<typeof collectTriangles> | null = null;
 /** 基板で切り口を作る三角形の頂点番号（切っている間だけ覚える。層の表示を変えたら作り直す） */
 let boardIndex: Uint32Array | null = null;
+let capUsed = 0;                                  // 使っている切り口のメッシュの数（cap.children の先頭から）
 let capMs = 0;                                    // 前回の切り口の計算にかかった時間
 let capTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1315,7 +1336,7 @@ function collectBoard(list: GlbLayer[], solids: NonNullable<GlbLayers['solids']>
 /** 基板の切り口を、金属（銅・ビア・パッド）とそれ以外の 2 つのメッシュにまとめて置く */
 function placeBoardCaps(built: Cap, list: GlbLayer[], solids: NonNullable<GlbLayers['solids']>, axis: number, normal: number) {
   const isMetal = (group: number) => /^(cu|holes)/.test(list[solids.layer[group]].key);
-  [false, true].forEach((metal, slot) => {
+  [false, true].forEach((metal) => {
     const groups = built.groups.filter((g) => isMetal(g.group) === metal);
     const index = new Uint32Array(groups.reduce((sum, g) => sum + g.indexEnd - g.indexStart, 0));
     const positions = new Float32Array(groups.reduce((sum, g) => sum + g.vertexEnd - g.vertexStart, 0) * 3);
@@ -1327,13 +1348,14 @@ function placeBoardCaps(built: Cap, list: GlbLayer[], solids: NonNullable<GlbLay
       vo += g.vertexEnd - g.vertexStart;
     }
     if (index.length > 0) {
-      placeCap(slot, undefined, positions, index, axis, normal, metal ? capMetalMat : capMat);
+      placeCap(undefined, positions, index, axis, normal, metal ? capMetalMat : capMat);
     }
   });
 }
 
-/** slot 番目の切り口のメッシュ（無ければ作る）に形を入れて出す。part は glTF の部品名 */
-function placeCap(slot: number, part: string | undefined, positions: Float32Array, index: Uint32Array, axis: number, normal: number, material = capMat) {
+/** 空いている切り口のメッシュ（無ければ作る）に形を入れて出す。part は glTF の部品名 */
+function placeCap(part: string | undefined, positions: Float32Array, index: Uint32Array, axis: number, normal: number, material = capMat) {
+  const slot = capUsed++;
   while (cap.children.length <= slot) {
     const mesh = new THREE.Mesh(new THREE.BufferGeometry(), capMat);
     mesh.castShadow = true;
@@ -1353,27 +1375,40 @@ function placeCap(slot: number, part: string | undefined, positions: Float32Arra
   cap.visible = true;
 }
 
+/** 作れたら 'cut'、平面がモデルの外で何も切り落とさないなら 'outside'、作らないファイル・状態なら 'none' */
+type CapState = 'cut' | 'outside' | 'none';
+
 /**
- * 切り口（ふた）を作り直す。localPlane は content のローカル座標の平面（null なら消す）。
- * skip なら計算を省いて切り口なしで切る（重いモデルでスライダーを動かしている間）。
- * 作れたら 'cut'、平面がモデルの外で何も切り落とさないなら 'outside'、作らないファイル・状態なら 'none'
+ * 切り口（ふた）を作り直し、平面ごとの結果を返す。localPlanes は content のローカル座標の平面（空なら消す）。
+ * skip なら計算を省いて切り口なしで切る（重いモデルでスライダーを動かしている間）
  */
-function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outside' | 'none' {
+function updateCaps(localPlanes: THREE.Plane[], skip: boolean): CapState[] {
   cap.visible = false;
+  capUsed = 0;
   for (const mesh of cap.children as THREE.Mesh[]) {
     mesh.geometry.dispose();
     mesh.geometry = new THREE.BufferGeometry();
     mesh.visible = false;
   }
-  if (!localPlane) {
+  if (localPlanes.length === 0) {
     gltfTriangles = null;
     boardIndex = null;
   }
   ui.sectionNote.hidden = true;
-  const position = model.geometry.attributes.position;
-  if (!localPlane || !hasModel || ghost || !(gltfModel || position) || skip) {
-    return 'none';
+  if (!hasModel || ghost || !(gltfModel || model.geometry.attributes.position) || skip) {
+    return localPlanes.map(() => 'none');
   }
+  const started = performance.now();
+  const states = localPlanes.map(addCap);
+  if (localPlanes.length > 0) {
+    capMs = performance.now() - started;
+  }
+  return states;
+}
+
+/** 平面 1 枚ぶんの切り口を足す */
+function addCap(localPlane: THREE.Plane): CapState {
+  const position = model.geometry.attributes.position;
   const n = localPlane.normal.toArray();
   const axis = n.findIndex((c) => Math.abs(c) > 0.5) as 0 | 1 | 2;
   const keep = n[axis] > 0 ? 1 : -1;
@@ -1386,7 +1421,6 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
     size: radius,
   };
   let built: Cap;
-  const started = performance.now();
   try {
     let input: CapInput;
     if (gltfModel) {
@@ -1408,18 +1442,17 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
     // 切り口は補助の表示。作れなくても、読み込みと断面そのものは続ける
     log(`断面の切り口を作れませんでした: ${err instanceof Error ? err.message : String(err)}`);
     return 'none';
-  } finally {
-    capMs = performance.now() - started;
   }
   if (!built.cuts) {
     return 'outside';
   }
-  ui.sectionNote.hidden = !built.incomplete;
+  if (built.incomplete) {
+    ui.sectionNote.hidden = false;
+  }
   if (gltfModel) {
     const { parts } = gltfModel;
     for (const g of built.groups) {
       placeCap(
-        g.group,
         parts.length >= 2 ? parts[g.group]?.label : undefined,
         built.positions.slice(g.vertexStart * 3, g.vertexEnd * 3),
         built.index.slice(g.indexStart, g.indexEnd).map((i) => i - g.vertexStart),
@@ -1430,7 +1463,7 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
   } else if (layers && solids) {
     placeBoardCaps(built, layers.list, solids, axis, -keep);
   } else if (built.index.length > 0) {
-    placeCap(0, undefined, built.positions, built.index, axis, -keep);
+    placeCap(undefined, built.positions, built.index, axis, -keep);
   }
   return 'cut';
 }
@@ -1438,35 +1471,39 @@ function updateCap(localPlane: THREE.Plane | null, skip: boolean): 'cut' | 'outs
 /** CAD の軸の断面 → ワールド座標の平面にして、材質・marks・measure に渡す。content の位置・モデルの置き方が変わるたびに呼ぶ */
 function updateClipPlanes(skipCap = false) {
   content.updateMatrixWorld(true);
-  let localPlane: THREE.Plane | null = null;
+  const localPlanes: THREE.Plane[] = [];
   if (section) {
     const kind = isGltf ? 'gltf' : 'file';
     const i = SECTION_AXIS_INDEX[section.axis];
-    // at より＋側を切り落とす＝残るのは「軸の値 ≦ at」。three は平面との符号つき距離が負の側を切るので、法線は −軸にする
-    const normalCad: Vec3 = [0, 0, 0];
-    normalCad[i] = -1;
-    const pointCad: Vec3 = [0, 0, 0];
-    pointCad[i] = section.at;
-    const n = new THREE.Vector3(...dirFromCad(normalCad, kind)).normalize();
-    const p = new THREE.Vector3(...fromCad(pointCad, kind, axesOrigin));
-    localPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(n, p);
+    // three は平面との符号つき距離が負の側を切るので、法線は残す側に向ける（at は −軸、from は ＋軸）
+    for (const [value, dir] of [[section.at, -1], [section.from, 1]] as const) {
+      if (value === null) {
+        continue;
+      }
+      const normalCad: Vec3 = [0, 0, 0];
+      normalCad[i] = dir;
+      const pointCad: Vec3 = [0, 0, 0];
+      pointCad[i] = value;
+      const n = new THREE.Vector3(...dirFromCad(normalCad, kind)).normalize();
+      const p = new THREE.Vector3(...fromCad(pointCad, kind, axesOrigin));
+      localPlanes.push(new THREE.Plane().setFromNormalAndCoplanarPoint(n, p));
+    }
   }
-  const capState = updateCap(localPlane, skipCap);
+  const states = updateCaps(localPlanes, skipCap);
   // 平面とぴったり同じ高さの面は、切れる・残るが画素ごとにばらつく。描く平面は残す側へわずかにずらして切り口だけを見せ、
   // 何も切り落とさないときは逆へずらしてモデルの端の面を残す。当たり判定・印の平面は、切り口の上の点を残すよう外へずらす
   const nudge = radius * CLIP_NUDGE_RATIO;
-  const shifted = (by: number) => {
-    if (!localPlane) {
-      return [];
-    }
-    const plane = localPlane.clone().applyMatrix4(content.matrixWorld);
-    plane.constant += by; // 正なら残す範囲が広がる
-    return [plane];
-  };
-  clipPlanes = shifted(capState === 'cut' ? -nudge : capState === 'outside' ? nudge : 0);
+  const shifted = (by: Record<CapState, number>) =>
+    localPlanes.map((local, k) => {
+      const plane = local.clone().applyMatrix4(content.matrixWorld);
+      plane.constant += by[states[k]]; // 正なら残す範囲が広がる
+      return plane;
+    });
+  clipPlanes = shifted({ cut: -nudge, outside: nudge, none: 0 });
   applyClipToMaterials();
-  marks.setClip(shifted(capState === 'none' ? 0 : nudge));
-  measure.setClip(shifted(capState === 'none' ? 0 : nudge));
+  const pickPlanes = shifted({ cut: nudge, outside: nudge, none: 0 });
+  marks.setClip(pickPlanes);
+  measure.setClip(pickPlanes);
   requestRaster();
 }
 
@@ -1500,7 +1537,8 @@ function applyClipToMaterials() {
 /** 断面を切る・動かす・解除する（null）。画面の部品・ViewState・描き直しまでそろえる */
 function setSection(next: Section | null, dragging = false) {
   clearTimeout(capTimer);
-  section = next ? { axis: next.axis, at: roundAt(next.at) } : null;
+  const round = (v: number | null) => (v === null ? null : roundAt(v));
+  section = next ? { axis: next.axis, at: round(next.at), from: round(next.from) } : null;
   if (section) {
     sectionAxis = section.axis;
   }
@@ -1510,19 +1548,30 @@ function setSection(next: Section | null, dragging = false) {
   scheduleViewSave();
 }
 
-/** section の op。at が null なら解除（axis は見ない）。それ以外は axis（x / y / z）と at（有限の数）が要る */
-function applySectionOp(op: { axis?: unknown; at?: unknown }) {
-  if (op.at === null) {
+/** 外から来た断面（命令・覚えておいた値）の検査。from が無いのは＋側だけ切る指定（前の版が覚えた値もこの形）。壊れていれば null */
+function readSection(raw: { axis?: unknown; at?: unknown; from?: unknown }): Section | null {
+  const { axis, at, from = null } = raw;
+  const ok = (v: unknown): v is number | null => v === null || (typeof v === 'number' && Number.isFinite(v));
+  if ((axis !== 'x' && axis !== 'y' && axis !== 'z') || !ok(at) || !ok(from)) {
+    return null;
+  }
+  if ((at === null && from === null) || (at !== null && from !== null && from >= at)) {
+    return null;
+  }
+  return { axis, at, from };
+}
+
+/** section の op。at が null で from が無ければ解除（axis は見ない） */
+function applySectionOp(op: { axis?: unknown; at?: unknown; from?: unknown }) {
+  if (op.at === null && (op.from ?? null) === null) {
     setSection(null);
     return;
   }
-  if (op.axis !== 'x' && op.axis !== 'y' && op.axis !== 'z') {
-    throw new Error("section: axis は 'x'・'y'・'z' のどれかで指定してください");
+  const next = readSection(op);
+  if (!next) {
+    throw new Error("section: axis は 'x'・'y'・'z'、at と from は数（mm）か null で、from < at になるように指定してください");
   }
-  if (typeof op.at !== 'number' || !Number.isFinite(op.at)) {
-    throw new Error('section: at は数（mm）か null（解除）で指定してください');
-  }
-  setSection({ axis: op.axis, at: op.at });
+  setSection(next);
 }
 
 for (const b of ui.sectionAxes) {
@@ -1534,22 +1583,51 @@ for (const b of ui.sectionAxes) {
     sectionAxis = axis; // 範囲を新しい軸のものに取り直してから、その真ん中で切り始める
     section = null;
     syncSectionUi();
-    setSection({ axis, at: Number(ui.sectionAt.value) });
+    const mid = (Number(ui.sectionAt.min) + Number(ui.sectionAt.max)) / 2;
+    setSection({ axis, at: mid, from: null });
   });
 }
-ui.sectionAt.addEventListener('input', () => {
-  const next: Section = { axis: sectionAxis, at: Number(ui.sectionAt.value) };
-  setSection(next, true);
-  if (capMs > CAP_SLOW_MS) {
-    capTimer = setTimeout(() => setSection(next), CAP_SETTLE_MS);
+
+// 範囲のスライダーは、同じ大きさの input を 2 つ重ねたもの。押す前に、ポインタに近いつまみの方を上に出す
+// （つまみのドラッグも、線を押して跳ばす操作も、標準の input のまま効く）
+ui.sectionRange.addEventListener('pointermove', (e) => {
+  if (e.buttons !== 0) {
+    return; // ドラッグ中は持ち替えない
   }
+  const rect = ui.sectionAt.getBoundingClientRect();
+  const min = Number(ui.sectionAt.min);
+  const max = Number(ui.sectionAt.max);
+  const ratio = (e.clientX - rect.left - SECTION_THUMB_PX / 2) / (rect.width - SECTION_THUMB_PX);
+  const mid = (Number(ui.sectionFrom.value) + Number(ui.sectionAt.value)) / 2;
+  ui.sectionRange.classList.toggle('fromOnTop', min + ratio * (max - min) < mid);
 });
-// 離したらすぐ仕上げる（省いた切り口を作る）
-ui.sectionAt.addEventListener('change', () => {
-  if (section && capMs > CAP_SLOW_MS) {
-    setSection(section);
-  }
-});
+for (const input of [ui.sectionFrom, ui.sectionAt]) {
+  input.addEventListener('input', () => {
+    const min = Number(input.min);
+    const max = Number(input.max);
+    // もう片方のつまみは追い越せない（1 刻みは残す）
+    let from = Number(ui.sectionFrom.value);
+    let at = Number(ui.sectionAt.value);
+    if (input === ui.sectionFrom) {
+      from = Math.min(from, at - SECTION_STEP);
+    } else {
+      at = Math.max(at, from + SECTION_STEP);
+    }
+    // 端まで戻した側は切らない。両方とも端なら解除
+    const next: Section = { axis: sectionAxis, at: at >= max ? null : at, from: from <= min ? null : from };
+    const cut = next.at !== null || next.from !== null ? next : null;
+    setSection(cut, true);
+    if (cut && capMs > CAP_SLOW_MS) {
+      capTimer = setTimeout(() => setSection(cut), CAP_SETTLE_MS);
+    }
+  });
+  // 離したらすぐ仕上げる（省いた切り口を作る）
+  input.addEventListener('change', () => {
+    if (section && capMs > CAP_SLOW_MS) {
+      setSection(section);
+    }
+  });
+}
 ui.sectionOff.addEventListener('click', () => setSection(null));
 
 // ---- 前の版（git の前の版を半透明の赤、今の版を半透明の緑で重ねる）----
@@ -1929,7 +2007,7 @@ async function sendMarksToClaude() {
     const parts = partStates();
     const userMarks = marks.getUserMarks(); // 描き込みが 1 つも無くても送れる（視点と画像だけ渡す使い方がある）
     const memo = pointMemo;
-    const sec = section ? { axis: section.axis, at: section.at } : null;
+    const sec = section ? { ...section } : null;
     const png = await marks.capture();
     vscode.postMessage({ type: 'sendMarks', seq, png, camera: cam, parts, marks: userMarks, memo, section: sec });
     // 返事（sendMarksResult）が来ないままなら、ボタンを押せるように戻す
@@ -2029,10 +2107,9 @@ function restorePointing(s: Partial<ViewState> | undefined) {
     pointUi?.setOpen(true);
   }
   // 断面も描き込みと同じ扱いで戻す（ファイルの長さが変わっても捨てない）。壊れた値は無視する
-  const sec = s.section;
-  if (sec && typeof sec === 'object' && (sec.axis === 'x' || sec.axis === 'y' || sec.axis === 'z')
-    && typeof sec.at === 'number' && Number.isFinite(sec.at)) {
-    setSection({ axis: sec.axis, at: sec.at });
+  const sec = s.section && typeof s.section === 'object' ? readSection(s.section) : null;
+  if (sec) {
+    setSection(sec);
   }
   pointUi?.syncMemo();
 }
@@ -2776,10 +2853,10 @@ async function execPoint(msg: PointMsg) {
           result.parts = partStates();
           result.marks = marks.getUserMarks();
           result.memo = pointMemo;
-          result.section = section ? { axis: section.axis, at: section.at } : null;
+          result.section = section ? { ...section } : null;
           break;
         case 'section':
-          applySectionOp(op as unknown as { axis?: unknown; at?: unknown });
+          applySectionOp(op as unknown as { axis?: unknown; at?: unknown; from?: unknown });
           break;
         case 'ghost': {
           const ref = (op as unknown as { ref?: unknown }).ref;

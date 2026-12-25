@@ -70,7 +70,7 @@ export type PointOp =
   | { op: 'screenshot' }
   | { op: 'get' }
   | { op: 'face'; at: Vec3; normal?: Vec3; text?: string }
-  | { op: 'section'; axis: 'x' | 'y' | 'z'; at: number | null }
+  | { op: 'section'; axis: 'x' | 'y' | 'z'; at: number | null; from?: number | null }
   | { op: 'ghost'; ref: string | null };
 
 export interface PointCommand {
@@ -93,7 +93,7 @@ export interface PointResult {
   marks?: unknown[];
   // get のとき: 全体への指示・断面（無ければ null）
   memo?: string;
-  section?: { axis: 'x' | 'y' | 'z'; at: number } | null;
+  section?: { axis: 'x' | 'y' | 'z'; at: number | null; from?: number | null } | null;
 }
 
 /** 「Claude に送る」で writeNote に渡す内容（file・image・kind は writeNote が決める） */
@@ -209,7 +209,9 @@ export function validateOp(raw: object): string | undefined {
       return undefined;
     case 'section':
       if (o.axis !== 'x' && o.axis !== 'y' && o.axis !== 'z') return "axis は 'x' / 'y' / 'z' のどれかで書いてください";
-      if (o.at !== null && !isFiniteNum(o.at)) return 'at は数値か null（解除）で書いてください';
+      if (o.at !== null && !isFiniteNum(o.at)) return 'at は数値か null（＋側を切らない。from も無ければ解除）で書いてください';
+      if (o.from !== undefined && o.from !== null && !isFiniteNum(o.from)) return 'from は数値か null（−側を切らない）で書いてください';
+      if (isFiniteNum(o.at) && isFiniteNum(o.from) && o.from >= o.at) return 'from は at より小さい値で書いてください';
       return undefined;
     case 'ghost':
       if (o.ref !== null && typeof o.ref !== 'string') return 'ref は文字列か null（解除）で書いてください';
