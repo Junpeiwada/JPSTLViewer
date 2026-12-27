@@ -50,6 +50,21 @@ const FACE_OPACITY = 0.45;        // 面の塗りの不透明度
 const FACE_OFFSET = -2;           // 面の塗りの polygonOffset（元の面とちらつかないよう手前へ寄せる）
 // ======================================================================
 
+/**
+ * 重い処理の途中で画面に返す。setTimeout は、裏に回ったときなどにブラウザが 1 回 1 秒まで間引くことがあり、
+ * 何十回も返すと待ちだけで数十秒になりうるので、間引かれない MessageChannel を使う
+ */
+function yieldToScreen(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
+}
+
 export type Tool = 'none' | 'pen' | 'eraser' | 'text' | 'pin' | 'arrow' | 'face';
 
 export interface CameraCad { pos: Vec3; target: Vec3; up: Vec3 }
@@ -94,7 +109,7 @@ interface Known { mesh: THREE.Mesh; tris: Uint32Array; sig: string; geometry: TH
 interface FaceWant { key: string; sig: string; at: Vec3; normal?: Vec3; part?: string; color: string }
 
 // 描き終えた線をモデル上の点に直す仕事。離した瞬間のカメラの複製を持つ（直す間に視点が動いてもずれないように）
-interface PenJob { pts: Px[]; color: MarkColor; cam: THREE.PerspectiveCamera; rect: DOMRect; gen: number }
+interface PenJob { pts: Px[]; color: MarkColor; cam: THREE.PerspectiveCamera; rect: DOMRect; gen: number; done: number }
 
 export class Marks {
   // Claude の印は CAD の座標のまま持つ。再読込で形の中心が動くと origin も変わるので、描くたびに変換する
@@ -109,6 +124,10 @@ export class Marks {
   private jobs: PenJob[] = [];                                                   // 3D の点に直している最中の線
   private running = false;
   private settlers: (() => void)[] = [];                                           // settle() で待っている人
+  private onProgress: ((done: number, total: number) => void) | null = null;       // settle() で待つ間の進み具合の知らせ先
+  /** 線を 3D に直す処理の内訳（最後の一続きの分）。遅いとき、計算と画面に返した待ちのどちらかをログから見分けるため */
+  readonly work = { calcMs: 0, waitMs: 0, yields: 0 };
+  private settledPts = 0;                                                         // 待ち始めてから済んだ線の点の数（線が複数でも進み具合を戻さない）
   private erasing: { pointerId: number; items: Item[] } | null = null;
   private down: { x: number; y: number; pointerId: number } | null = null;       // クリックで置く道具の押した位置
   private textBox: { input: HTMLInputElement; at: Vec3; part?: string; color: MarkColor } | null = null;
@@ -350,16 +369,29 @@ export class Marks {
     this.requestRender();
   }
 
-  /** 離した線をモデルの上の点に直す処理が全部終わるまで待つ（空ならすぐ解決。処理が失敗しても解決する） */
-  settle(): Promise<void> {
+  /**
+   * 離した線をモデルの上の点に直す処理が全部終わるまで待つ（空ならすぐ解決。処理が失敗しても解決する）。
+   * onProgress には、線の点のうち済んだ数と全体の数を、画面に返すたびに知らせる
+   */
+  settle(onProgress?: (done: number, total: number) => void): Promise<void> {
     if (!this.running && this.jobs.length === 0) {
       return Promise.resolve();
     }
     const done = new Promise<void>((resolve) => this.settlers.push(resolve));
+    if (onProgress) {
+      this.onProgress = onProgress;
+      this.settledPts = 0;
+      this.reportProgress();
+    }
     if (!this.running) {
       void this.runJobs(); // 走っていないのに仕事が残っているなら起こす（止まったままにしない）
     }
     return done;
+  }
+
+  private reportProgress() {
+    const n = this.settledPts;
+    this.onProgress?.(this.jobs.reduce((s, j) => s + j.done, n), this.jobs.reduce((s, j) => s + j.pts.length, n));
   }
 
   /** 描きかけの線・入力中の文字をやめたら true。無ければ false（もう一度の Esc でモードを出る） */
@@ -453,9 +485,10 @@ export class Marks {
   /**
    * WebGL の絵に印を重ねた PNG。長辺は 1600 px まで。描きかけの線・入力欄は写さない。
    * 表に出ていない（大きさ 0）ときは 5 秒まで待ち、それでも 0 なら例外。
-   * 隠れた webview では requestAnimationFrame が止まるので setTimeout で待つ
+   * 隠れた webview では requestAnimationFrame が止まるので setTimeout で待つ。
+   * lap を渡すと、段階が終わるたびに名前を付けて呼ぶ（所要時間のログ用）
    */
-  async capture(): Promise<Uint8Array> {
+  async capture(lap?: (name: string) => void): Promise<Uint8Array> {
     const hidden = () =>
       this.canvas.clientWidth === 0 || this.canvas.clientHeight === 0 || this.canvas.width === 0 || this.canvas.height === 0;
     const deadline = Date.now() + SHOT_WAIT_MS;
@@ -467,7 +500,9 @@ export class Marks {
     }
     const w = this.canvas.clientWidth;
     const h = this.canvas.clientHeight;
+    lap?.('表示待ち');
     this.renderNow();
+    lap?.('描き直し');
     const shrink = Math.min(1, MAX_SHOT_PX / Math.max(this.canvas.width, this.canvas.height));
     const out = document.createElement('canvas');
     out.width = Math.max(1, Math.round(this.canvas.width * shrink));
@@ -481,11 +516,14 @@ export class Marks {
     // 画面と同じ描画の関数で、CSS px の座標系のまま出力の大きさに拡大して描く（描きかけは写さない）
     ctx.setTransform(out.width / w, 0, 0, out.height / h, 0, 0);
     this.paint(ctx, w, h, false);
+    lap?.('縮小と印');
     const blob = await new Promise<Blob | null>((resolve) => out.toBlob(resolve, 'image/png'));
     if (!blob) {
       throw new Error('PNG に書き出せませんでした');
     }
-    return new Uint8Array(await blob.arrayBuffer());
+    const png = new Uint8Array(await blob.arrayBuffer());
+    lap?.('PNG 化');
+    return png;
   }
 
   /** 印の一覧を、座標系が CSS px（左上が原点・幅 w・高さ h）の 2D コンテキストに描く。画面用と撮影用で共有。live は描きかけも描く */
@@ -1198,7 +1236,7 @@ export class Marks {
     // clone(false) は子（ライト・影の部品）まで複製しない。行列・投影は Camera.copy が写す
     this.camera.updateMatrixWorld(true);
     const cam = new THREE.PerspectiveCamera().copy(this.camera, false);
-    this.jobs.push({ pts: thin(s.pts, PEN_MAX_POINTS), color: this._color, cam, rect: s.rect, gen: this.gen });
+    this.jobs.push({ pts: thin(s.pts, PEN_MAX_POINTS), color: this._color, cam, rect: s.rect, gen: this.gen, done: 0 });
     void this.runJobs();
     this.opts.onChange();
   }
@@ -1208,6 +1246,7 @@ export class Marks {
       return;
     }
     this.running = true;
+    Object.assign(this.work, { calcMs: 0, waitMs: 0, yields: 0 });
     try {
       while (this.jobs.length > 0) {
         const job = this.jobs[0];
@@ -1221,6 +1260,7 @@ export class Marks {
           continue; // 取り消し・すべて消す・setUserMarks で捨てられた
         }
         this.jobs.shift();
+        this.settledPts += job.pts.length;
         try {
           if (mark && job.gen === this.gen) {
             this.flushErase(); // なぞり消しの途中の分を先に履歴へ（取り消し・やり直しで並びが入れ替わらないように）
@@ -1234,6 +1274,7 @@ export class Marks {
       }
     } finally {
       this.running = false;
+      this.onProgress = null;
       const waiting = this.settlers;
       this.settlers = [];
       for (const resolve of waiting) {
@@ -1269,15 +1310,22 @@ export class Marks {
         cads.push(null);
         anchors.push(null);
       }
+      job.done++;
       if (performance.now() - t0 > SLICE_MS) {
-        await new Promise((r) => setTimeout(r, 0)); // 画面に返す
+        this.reportProgress();
+        const y0 = performance.now();
+        this.work.calcMs += y0 - t0;
+        await yieldToScreen();
         t0 = performance.now();
+        this.work.waitMs += t0 - y0;
+        this.work.yields++;
         if (job.gen !== this.gen || !this.jobs.includes(job)) {
           return null;
         }
         this.model.updateMatrixWorld(true);
       }
     }
+    this.work.calcMs += performance.now() - t0;
     if (job.gen !== this.gen || !this.jobs.includes(job)) {
       return null;
     }

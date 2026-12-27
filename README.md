@@ -176,6 +176,6 @@ STL の色は正式な規格ではありません。この拡張は、多くの�
 
 ## ライセンス
 
-MIT です。同梱している three.js（MIT）の著作権表示は [ThirdPartyNotices.txt](ThirdPartyNotices.txt) に載せています。STEP / IGES の読み込みに使う occt-import-js は LGPL-2.1、Open CASCADE Technology は LGPL-2.1（Open CASCADE の例外つき）で、`media/occt/` に別ファイルのまま同梱しています（ライセンス文も同じ場所にあります）。
+MIT です。同梱している three.js（MIT）と three-mesh-bvh（MIT）の著作権表示は [ThirdPartyNotices.txt](ThirdPartyNotices.txt) に載せています。STEP / IGES の読み込みに使う occt-import-js は LGPL-2.1、Open CASCADE Technology は LGPL-2.1（Open CASCADE の例外つき）で、`media/occt/` に別ファイルのまま同梱しています（ライセンス文も同じ場所にあります）。
 
 開発・ビルドの情報は [docs/development.md](docs/development.md) を参照してください。

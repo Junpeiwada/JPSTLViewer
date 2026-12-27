@@ -1150,6 +1150,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
         }
         case 'sendMarks': {
           // 「Claude に送る」。webview からの入力なので形を検査し、壊れた要素は捨ててから note.md にする
+          const receivedAt = Date.now(); // 所要時間のログ用
           // 返事は必ず返す（返さないと webview が「送っています…」のまま残る）。seq は webview が振った連番をそのまま返す
           const reply = (r: { ok: boolean; path?: string; error?: string }) =>
             panel.webview.postMessage({ type: 'sendMarksResult', seq: msg.seq, ok: r.ok, path: r.path, error: r.error }).then(
@@ -1177,6 +1178,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
               },
               toBytes(msg.png),
             );
+            const wroteAt = Date.now();
             if (result.ok && result.path) {
               // コピーだけ失敗してもファイルは書けているので、ok のまま理由を添える
               let copyError: string | undefined;
@@ -1188,6 +1190,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
                 copyError = `ファイルは書けましたが、クリップボードにコピーできませんでした（${result.path}）`;
                 vscode.window.setStatusBarMessage(`Claude に送りました: ${result.path}（クリップボードへのコピーは失敗）`, 5000);
               }
+              const handoff = typeof msg.sentAt === 'number' ? `${receivedAt - msg.sentAt}ms` : '不明';
+              log(`「Claude に送る」の時間（拡張側）: 画面からの受け渡し ${handoff} / 書き込み ${wroteAt - receivedAt}ms / クリップボード ${Date.now() - wroteAt}ms`);
               reply({ ...result, ...(copyError ? { error: copyError } : {}) });
             } else {
               vscode.window.setStatusBarMessage(`Claude に送れませんでした: ${result.error ?? ''}`, 5000);

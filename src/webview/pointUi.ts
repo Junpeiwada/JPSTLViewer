@@ -156,6 +156,8 @@ export interface PointUi {
   /** 「指示」ボタンを押せるか（モデルが無い間は押せない） */
   setEnabled(on: boolean): void;
   setSending(busy: boolean): void;
+  /** 送る前の線の計算を待つ間、済んだ点の数をボタンに出す */
+  setSendProgress(done: number, total: number): void;
   showResult(ok: boolean, text: string): void;
 }
 
@@ -472,6 +474,10 @@ export function createPointUi(opts: PointUiOptions): PointUi {
         resultBox.textContent = '';
         resultBox.className = '';
       }
+    },
+    setSendProgress(done, total) {
+      if (!built || !sending) return;
+      sendBtn.textContent = `線を計算中 ${done}/${total}`;
     },
     showResult(ok, text) {
       if (!built) return;

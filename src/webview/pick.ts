@@ -1,6 +1,7 @@
 // 画面の点 → モデル上の点。計測（measure.ts）と印（marks.ts）で共有する。
 // 当たった三角形の頂点が近ければそこへ吸着する。隠した部品・当てない物（重ねる層など）は除く。
 import * as THREE from 'three';
+import { intersectModel } from './raycast';
 
 // ===== 定数 ===========================================================
 const SNAP_PX = 10; // クリック位置から画面上でこの距離以内の頂点に吸着する
@@ -37,8 +38,8 @@ export class Picker {
     const rect = this.canvas.getBoundingClientRect();
     const ndc = new THREE.Vector2(((x - rect.left) / rect.width) * 2 - 1, -((y - rect.top) / rect.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
-    // Raycaster は visible を見ないので、隠した部品（親が非表示のものも）はここで除く。断面で切った側の当たりも飛ばす
-    const hit = this.raycaster.intersectObject(this.model, true).find((h) => h.face && this.shown(h.object) && !this.clipped(h.point));
+    // 隠した部品（親が非表示のものも）は調べる前に除く。断面で切った側の当たりは飛ばす
+    const hit = intersectModel(this.raycaster, this.model, (o) => this.shown(o)).find((h) => h.face && !this.clipped(h.point));
     if (!hit || !hit.face) {
       return null;
     }

@@ -1983,6 +1983,7 @@ function partStates(): { name: string; visible: boolean }[] {
 // ---- 「Claude に送る」----
 let sendingMarks = false;
 let sendTimer: ReturnType<typeof setTimeout> | undefined;
+let sendStartedAt = 0; // ボタンを押した時刻（performance.now。完了までの合計をログに出す）
 let sendSeq = 0; // 送るたびに振る連番。拡張が返事にそのまま返し、最後に送ったものの返事だけ受ける
 
 async function sendMarksToClaude() {
@@ -1990,6 +1991,15 @@ async function sendMarksToClaude() {
     return;
   }
   sendingMarks = true;
+  sendStartedAt = performance.now();
+  // 段階ごとの所要時間（遅いときに、どこで待ったかをログから見分けるため）
+  const laps: string[] = [];
+  let lapAt = sendStartedAt;
+  const lap = (name: string) => {
+    const now = performance.now();
+    laps.push(`${name} ${Math.round(now - lapAt)}ms`);
+    lapAt = now;
+  };
   pointUi?.setSending(true);
   try {
     if (!hasModel) {
@@ -2000,7 +2010,12 @@ async function sendMarksToClaude() {
     }
     const seq = ++sendSeq;
     await waitSettled();
-    await marks.settle(); // 離した直後の線（モデルの上の点に直している最中）が済むまで待つ
+    lap('描画の落ち着き待ち');
+    // 離した直後の線（モデルの上の点に直している最中）が済むまで待つ。待つ間は進み具合をボタンに出す
+    await marks.settle((done, total) => pointUi?.setSendProgress(done, total));
+    pointUi?.setSending(true); // ボタンの字を進み具合から戻す
+    lap('線の計算待ち');
+    const work = marks.work;
     marks.draw(); // 撮影の絵と画面の印をそろえる
     // 値は撮る直前にそろえて取る（撮影を待つ間に視点や描き込みが変わっても、画像と食い違わない）
     const cam = cameraToCad();
@@ -2008,8 +2023,12 @@ async function sendMarksToClaude() {
     const userMarks = marks.getUserMarks(); // 描き込みが 1 つも無くても送れる（視点と画像だけ渡す使い方がある）
     const memo = pointMemo;
     const sec = section ? { ...section } : null;
-    const png = await marks.capture();
-    vscode.postMessage({ type: 'sendMarks', seq, png, camera: cam, parts, marks: userMarks, memo, section: sec });
+    lap('値の取り出し');
+    const png = await marks.capture(lap);
+    // sentAt は拡張が受け渡しの時間を測るため（別プロセスなので performance.now でなく Date.now）
+    vscode.postMessage({ type: 'sendMarks', seq, sentAt: Date.now(), png, camera: cam, parts, marks: userMarks, memo, section: sec });
+    lap('postMessage');
+    log(`「Claude に送る」の時間（画面側）: ${laps.join(' / ')} / 計 ${Math.round(lapAt - sendStartedAt)}ms（印 ${userMarks.length} 個・PNG ${Math.round(png.byteLength / 1024)} KB・直前の線の処理: 計算 ${Math.round(work.calcMs)}ms、画面に返した待ち ${Math.round(work.waitMs)}ms / ${work.yields} 回）`);
     // 返事（sendMarksResult）が来ないままなら、ボタンを押せるように戻す
     clearTimeout(sendTimer);
     sendTimer = setTimeout(() => finishSend(false, '返事がありません（拡張が応答しませんでした）'), SEND_RESULT_TIMEOUT_MS);
@@ -2019,7 +2038,7 @@ async function sendMarksToClaude() {
 }
 
 function finishSend(ok: boolean, text: string) {
-  log(`「Claude に送る」${ok ? '成功' : '失敗'}: ${text.replace(/\n/g, ' ')}`);
+  log(`「Claude に送る」${ok ? '成功' : '失敗'}（押してから ${Math.round(performance.now() - sendStartedAt)}ms）: ${text.replace(/\n/g, ' ')}`);
   clearTimeout(sendTimer);
   sendingMarks = false;
   pointUi?.setSending(false);
@@ -3068,8 +3087,10 @@ window.addEventListener('message', (event) => {
         log(`古い送信の返事を捨てた: seq ${msg.seq}（最後に送ったのは ${sendSeq}）`);
         break;
       }
-      if (msg.ok) {
-        finishSend(true, document.documentElement.dataset.host === 'mac' ? '画像と指示を用意しました。下のボタンでコピーできます。' : `送りました（クリップボードに入れました）${typeof msg.path === 'string' ? `\n${msg.path}` : ''}`);
+      if (msg.ok && typeof msg.error === 'string' && msg.error) {
+        finishSend(false, msg.error); // ファイルは書けたがコピーできなかった。貼り付けても前の中身になるので成功と出さない
+      } else if (msg.ok) {
+        finishSend(true, document.documentElement.dataset.host === 'mac' ? '画像と指示を用意しました。下のボタンでコピーできます。' : `コピーしました。Claude に貼り付けてください${typeof msg.path === 'string' ? `\n${msg.path}` : ''}`);
       } else {
         finishSend(false, typeof msg.error === 'string' && msg.error ? msg.error : '送れませんでした');
       }
