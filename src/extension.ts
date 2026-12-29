@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { randomUUID } from 'node:crypto';
 import { exportGlb, findKicadCli, openInKicad as launchKicad, KicadCli, KicadMissing } from './kicad';
 import { GlbCache } from './glbCache';
 import { externalUris, isCompleteGltf, uriToRelativePath, usesBasisTexture } from './gltfResources';
@@ -112,6 +113,20 @@ function toBytes(v: unknown): Uint8Array | undefined {
   return undefined;
 }
 
+// 表に出ているタブが、これだけたっても resolveCustomEditor に来なければ、拡張ホストの再起動で取り残されたものとみなす
+const ORPHAN_WAIT_MS = 1500;
+// 同じタブを続けて開き直さない間隔（開き直しても受け渡されないときに繰り返さない）
+const REOPEN_INTERVAL_MS = 30000;
+// パネルごとの視点・計測・描き込みの控え（workspaceState）。開き直すタブに引き継ぐ
+const VIEW_STATES_KEY = 'viewStates';
+
+/** 控えの 1 件 */
+interface SavedView {
+  key: string; // reviveKey
+  column: number | undefined;
+  state: object;
+}
+
 export function activate(context: vscode.ExtensionContext) {
   // 出力パネルの「JP STL Viewer」。3D が白くなる・消えるといった、後から再現しにくい不具合を追うためのログ
   const log = vscode.window.createOutputChannel('JP STL Viewer', { log: true });
@@ -121,6 +136,7 @@ export function activate(context: vscode.ExtensionContext) {
   pointing.watch();
   context.subscriptions.push(
     log,
+    provider.watchOrphans(),
     // retainContextWhenHidden は使わない。裏のタブまで WebGL コンテキストと GPU メモリを持ち続けると、
     // webview 全体で共有するコンテキスト数の上限やメモリ不足で、表のタブの 3D が消えることがある。
     // 裏に回ると webview は破棄され、戻ると作り直される（視点と計測は webview の state から戻す）
@@ -160,6 +176,10 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {}
+
+function reviveKey(uri: vscode.Uri, viewType: string): string {
+  return `${viewType} ${uri.toString()}`;
+}
 
 function isPcbUri(uri: vscode.Uri): boolean {
   return uri.path.toLowerCase().endsWith('.kicad_pcb');
@@ -661,6 +681,165 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     return e.disposed ? 'ビューアが閉じられました' : `ビューアの準備が間に合いませんでした（${POINT_TIMEOUT_MS / 1000} 秒）`;
   }
 
+  // ---- 拡張ホストの再起動からの復旧 ----
+  // 拡張ホストだけが再起動する（拡張の更新・有効化の変更・異常終了）と、VSCode は開いていたカスタムエディタを
+  // 新しい拡張ホストに渡し直さない。画面は残るが postMessage はどこにも届かず、裏から戻ると「受け取り中」のまま止まる。
+  // 表に出ているタブは正常なら必ず resolveCustomEditor に来るので、来ないものを見つけて閉じて開き直す。
+  // まだ表に出ていないタブは、ウィンドウの復元で受け渡しを待っているだけのことがあるので触らない（表に出たときに確かめる）
+  private orphanTimer: ReturnType<typeof setTimeout> | undefined;
+  private reopening = false;
+  private readonly reopenedAt = new Map<string, number>();
+  // 開き直すタブに渡す控え（reviveKey → state）
+  private readonly restores = new Map<string, object>();
+
+  watchOrphans(): vscode.Disposable {
+    this.pruneViewStates();
+    const schedule = () => {
+      clearTimeout(this.orphanTimer);
+      this.orphanTimer = setTimeout(() => void this.reopenOrphans(), ORPHAN_WAIT_MS);
+    };
+    schedule();
+    const tabs = vscode.window.tabGroups.onDidChangeTabs(schedule);
+    const groups = vscode.window.tabGroups.onDidChangeTabGroups(schedule);
+    return new vscode.Disposable(() => {
+      clearTimeout(this.orphanTimer);
+      tabs.dispose();
+      groups.dispose();
+    });
+  }
+
+  /** タブがこの拡張のプレビューで、今の拡張ホストにつながっていなければ、その uri と viewType を返す（裏のタブは復元待ちのこともある） */
+  private unresolved(tab: vscode.Tab | undefined, column: number): { uri: vscode.Uri; viewType: string } | undefined {
+    if (!(tab?.input instanceof vscode.TabInputCustom)) {
+      return undefined;
+    }
+    const { uri, viewType } = tab.input;
+    if (viewType !== VIEW_TYPE && viewType !== PCB_VIEW_TYPE) {
+      return undefined;
+    }
+    const known = [...this.entries].some(
+      (e) => e.panel.viewType === viewType && e.uri.toString() === uri.toString() && e.panel.viewColumn === column,
+    );
+    return known ? undefined : { uri, viewType };
+  }
+
+  private async reopenOrphans(): Promise<void> {
+    if (this.reopening) {
+      return; // 進行中のループが、増えた分も見る
+    }
+    this.reopening = true;
+    try {
+      // 開き直すとタブと列の情報が作り直されるので、1 ファイルごとに取り直す
+      for (;;) {
+        const orphan = vscode.window.tabGroups.all
+          .map((g) => this.unresolved(g.activeTab, g.viewColumn))
+          .find((o) => o && Date.now() - (this.reopenedAt.get(reviveKey(o.uri, o.viewType)) ?? -Infinity) > REOPEN_INTERVAL_MS);
+        if (!orphan) {
+          return;
+        }
+        this.reopenedAt.set(reviveKey(orphan.uri, orphan.viewType), Date.now());
+        await this.reopenFile(orphan.uri, orphan.viewType);
+      }
+    } catch (err) {
+      this.log.error(`復旧に失敗: ${err}`);
+    } finally {
+      this.reopening = false;
+    }
+  }
+
+  /**
+   * 取り残されたファイルのタブを開き直す。VSCode は同じファイルのタブで文書を共有し、1 枚でも残っていると
+   * 前の拡張ホストの文書を使い回して開けない（An error occurred while loading view）ので、ほかの列の分も全部閉じてから開く
+   */
+  private async reopenFile(uri: vscode.Uri, viewType: string): Promise<void> {
+    const groups = vscode.window.tabGroups;
+    const key = reviveKey(uri, viewType);
+    const targets = groups.all.flatMap((group) =>
+      group.tabs.flatMap((tab, index) => {
+        const o = this.unresolved(tab, group.viewColumn);
+        return o && reviveKey(o.uri, o.viewType) === key
+          ? [{ tab, index, viewColumn: group.viewColumn, inActiveGroup: group.isActive, isPinned: tab.isPinned, isPreview: tab.isPreview, only: group.tabs.length === 1 }]
+          : [];
+      }),
+    );
+    this.log.info(`復旧: 拡張ホストの再起動で取り残されたタブを開き直す: ${uri.fsPath}（${targets.length} 枚）`);
+    const saved = targets.map((t) => this.takeViewState(key, t.viewColumn));
+    // 列に 1 枚だけのタブを閉じると列ごと消えて並びが崩れるので、開き直すまで仮のタブで列を保つ
+    const holders =
+      groups.all.length > 1
+        ? targets
+            .filter((t) => t.only)
+            .map((t) => vscode.window.createWebviewPanel('jpstlviewer.holder', '開き直しています…', { viewColumn: t.viewColumn, preserveFocus: true }))
+        : [];
+    try {
+      await groups.close(targets.map((t) => t.tab), true);
+      for (const [i, t] of targets.entries()) {
+        const state = saved[i];
+        if (state) {
+          this.restores.set(key, state);
+        } else {
+          this.restores.delete(key);
+        }
+        await vscode.commands.executeCommand('vscode.openWith', uri, viewType, { viewColumn: t.viewColumn, preserveFocus: true, preview: t.isPreview });
+        // 位置とピン留めはアクティブな列でしか戻せない（コマンドがアクティブなエディタに効くため）
+        const now = groups.activeTabGroup.activeTab?.input;
+        if (t.inActiveGroup && now instanceof vscode.TabInputCustom && now.uri.toString() === uri.toString()) {
+          await vscode.commands.executeCommand('moveActiveEditor', { to: 'position', by: 'tab', value: t.index + 1 });
+          if (t.isPinned) {
+            await vscode.commands.executeCommand('workbench.action.pinEditor');
+          }
+        }
+      }
+    } finally {
+      this.restores.delete(key);
+      for (const h of holders) {
+        h.dispose();
+      }
+    }
+  }
+
+  private viewStates(): Record<string, SavedView> {
+    return { ...this.context.workspaceState.get<Record<string, SavedView>>(VIEW_STATES_KEY) };
+  }
+
+  /** パネルの控えを置き換える（undefined で消す） */
+  private saveViewState(panelId: string, view: SavedView | undefined): void {
+    const all = this.viewStates();
+    if (view) {
+      all[panelId] = view;
+    } else if (panelId in all) {
+      delete all[panelId];
+    } else {
+      return;
+    }
+    void this.context.workspaceState.update(VIEW_STATES_KEY, all);
+  }
+
+  /** 控えを取り出す。同じファイルを並べて開いていたら、同じ列のものを優先する */
+  private takeViewState(key: string, column: number): object | undefined {
+    const found = Object.entries(this.viewStates()).filter(([, v]) => v.key === key);
+    const hit = found.find(([, v]) => v.column === column) ?? found[0];
+    if (!hit) {
+      return undefined;
+    }
+    this.saveViewState(hit[0], undefined);
+    return hit[1].state;
+  }
+
+  /** もうタブの無いファイルの控えを捨てる */
+  private pruneViewStates(): void {
+    const open = new Set(
+      vscode.window.tabGroups.all.flatMap((g) =>
+        g.tabs.flatMap((t) => (t.input instanceof vscode.TabInputCustom ? [reviveKey(t.input.uri, t.input.viewType)] : [])),
+      ),
+    );
+    const all = Object.entries(this.viewStates());
+    const kept = all.filter(([, v]) => open.has(v.key));
+    if (kept.length !== all.length) {
+      void this.context.workspaceState.update(VIEW_STATES_KEY, Object.fromEntries(kept));
+    }
+  }
+
   openCustomDocument(uri: vscode.Uri): vscode.CustomDocument {
     return { uri, dispose: () => {} };
   }
@@ -669,6 +848,9 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
     const mediaRoot = vscode.Uri.joinPath(this.context.extensionUri, 'media');
     panel.webview.options = { enableScripts: true, localResourceRoots: [mediaRoot] };
     const uri = document.uri;
+    const panelId = randomUUID();
+    // 復旧で開き直したタブなら、前の画面の状態を最初の init で渡す
+    const restore = this.restores.get(reviveKey(uri, panel.viewType));
     const isPcb = isPcbUri(uri);
     const isGltf = isGltfUri(uri);
     const cad = cadKindOf(uri);
@@ -1056,6 +1238,8 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           log(`webview: ${msg.message}`);
           break;
         case 'ready': {
+          // 拡張とつながっていることをすぐ返す（init は occt の読み込みで遅れることがある）
+          void panel.webview.postMessage({ type: 'hello' });
           ready = true;
           // ready が来た印（alive にするのは init を送り終えてから。grace の決め打ちは ready が来ていないときだけ）
           entry.readySeen = true;
@@ -1078,6 +1262,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           }
           panel.webview.postMessage({
             type: 'init',
+            restore,
             config: this.readConfig(),
             isPcb,
             isGltf,
@@ -1106,6 +1291,11 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
           break;
         case 'openInKicad':
           this.openInKicad(uri);
+          break;
+        case 'viewState':
+          if (msg.state && typeof msg.state === 'object') {
+            this.saveViewState(panelId, { key: reviveKey(uri, panel.viewType), column: panel.viewColumn, state: msg.state });
+          }
           break;
         case 'look':
           this.saveLook(uri, msg.look as Look);
@@ -1288,6 +1478,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 
     panel.onDidDispose(() => {
       log('閉じた');
+      this.saveViewState(panelId, undefined);
       this.panels.delete(panel);
       this.entries.delete(entry);
       entry.disposed = true;
@@ -1410,7 +1601,7 @@ class StlPreviewProvider implements vscode.CustomReadonlyEditorProvider {
 </head>
 <body>
 <!-- 画面の部品は webview.js 側で組み立てる（HTML と JS の版ずれで壊れないように） -->
-<script nonce="${nonce}" src="${script}" data-decoders="${decoders}/"></script>
+<script nonce="${nonce}" src="${script}" data-decoders="${decoders}/" data-host="vscode"></script>
 </body>
 </html>`;
   }

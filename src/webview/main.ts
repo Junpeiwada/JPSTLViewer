@@ -2097,6 +2097,7 @@ function saveViewNow() {
     section,
   };
   vscode.setState(state);
+  vscode.postMessage({ type: 'viewState', state }); // 拡張側にも控える（タブを開き直すと webview の state は消える）
 }
 // ドラッグを離したらすぐ覚える（直後にタブを切り替えても最後の視点が残るように）。
 // 回転を止めて始めたドラッグ（描くモードの左ドラッグ）は視点が動いておらず、描き込みの保存は Marks の onChange が受け持つので飛ばす
@@ -3013,10 +3014,26 @@ async function loadLastData(wantFit: boolean) {
   }
 }
 
+// 拡張は ready にすぐ hello を返す。返らなければ拡張とのつながりが切れている（拡張ホストの再起動など）。
+// ふつうは拡張側がタブを開き直す（extension.ts の reopenOrphans）ので、これはそれが働かないときの案内
+const HELLO_WAIT_MS = 8000;
+let helloTimer: ReturnType<typeof setTimeout> | undefined;
+const NO_HOST_MESSAGE = '拡張機能から返事がありません。タブを閉じて開き直してください';
+
 window.addEventListener('message', (event) => {
   const msg = event.data;
   switch (msg.type) {
+    case 'hello':
+      clearTimeout(helloTimer);
+      if (ui.message.textContent === NO_HOST_MESSAGE) {
+        ui.message.textContent = ''; // 遅れて返事が来た
+        setStatus(RECEIVING);
+      }
+      break;
     case 'init':
+      if (msg.restore && !vscode.getState()) {
+        vscode.setState(msg.restore); // 復旧で開き直したタブ。最初の load が state から視点・計測・描き込みを戻す
+      }
       config = { ...DEFAULT_CONFIG, ...msg.config };
       look = { ...DEFAULT_LOOK, ...(msg.look ?? {}) };
       look.colorMap = { ...(look.colorMap ?? {}) };
@@ -3138,3 +3155,9 @@ frame();
 setStatus(RECEIVING);
 worker = createWorker(); // ファイルが届く前に起こしておき、最初の解析で起動を待たないようにする
 vscode.postMessage({ type: 'ready' });
+if (document.querySelector('script[data-host="vscode"]')) { // Mac アプリは hello を返さない
+  helloTimer = setTimeout(() => {
+    setStatus('');
+    ui.message.textContent = NO_HOST_MESSAGE;
+  }, HELLO_WAIT_MS);
+}
