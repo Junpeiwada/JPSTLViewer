@@ -32,7 +32,7 @@ VS Code Marketplace への公開・更新に関するメモ。
 - `package.json` の `version` を上げたか（Marketplace は同じ番号を拒否する）
 - `npm run package` で VSIX を作り、`unzip -l jpstlviewer-<版>.vsix` で中身を見る。入るのは `package.json`・`readme.md`・`LICENSE.txt`・`ThirdPartyNotices.txt`・`images/icon.png`・`out/extension.js`・`media/webview.js`・`media/webview.css`・`media/occt/` の 4 ファイル（STEP / IGES 用の occt-import-js。`npm run compile` でコピーされる）だけ（スクリーンショットは `.vscodeignore` で外してある。README の画像は GitHub から読まれる）
 - README の画像は相対パスで書き、`repository` の GitHub から表示される。**push してから公開する**（先に公開すると Marketplace の README の画像が切れる）
-- 手元に `npm run install-local` で入れた版が公開版より新しいと、VSCode は公開版に切り替わらない。切り替えるときは手元の版をアンインストールしてから Marketplace から入れる
+- 普段の VSCode に手元の VSIX を入れていると、その版に固定され、公開版に切り替わらない。`npm run install-store` でストア版に入れ直す
 
 ## 通常の更新フロー（2回目以降）
 

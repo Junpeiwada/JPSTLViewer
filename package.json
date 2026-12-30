@@ -191,7 +191,8 @@
     "watch": "node esbuild.mjs --watch",
     "vscode:prepublish": "npm run compile",
     "package": "vsce package",
-    "install-local": "npm run package && \"$(command -v code || echo '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code')\" --install-extension jpstlviewer-$npm_package_version.vsix --force && echo \"\n======\n✅ インストールが正常に完了しました。VSCode をリロード（Cmd+Shift+P →『Developer: Reload Window』）すると新バージョンが有効になります。\n======\"",
+    "try": "npm run vscode:prepublish && sh scripts/code.sh try",
+    "install-store": "sh scripts/code.sh store",
     "publish": "vsce publish",
     "publish:patch": "vsce publish patch"
   },

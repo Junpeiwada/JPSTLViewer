@@ -5,7 +5,7 @@
 ## 目次
 
 - [開発](#開発)
-- [手元へのインストール（VSIX）](#手元へのインストールvsix)
+- [手元で試す・ストア版に戻す](#手元で試すストア版に戻す)
 - [公開（Marketplace）](#公開marketplace)
 - [設計メモ](#設計メモ)
   - [ライティング](#ライティング)
@@ -38,14 +38,17 @@ npm run watch       # webview の監視ビルド
 
 VSCode でこのフォルダを開いて F5（拡張機能開発ホスト）で動作確認。
 
-## 手元へのインストール（VSIX）
+## 手元で試す・ストア版に戻す
 
 ```bash
-npm run install-local   # コンパイル → VSIX 生成 → この VSCode にインストール（一発）
+npm run try             # 開発中の版を、普段と別の VSCode で開く（-- <フォルダ> で開く場所を指定）
+npm run install-store   # 普段の VSCode をストア版に入れ直す
 ```
 
-VSCode から実行する場合は ⌘⇧P →「Tasks: Run Task」→「npm: install-local」。
-インストール後はウィンドウをリロード（⌘⇧P →「Developer: Reload Window」）すると反映される。
+VSCode から実行する場合は ⌘⇧P →「Tasks: Run Task」→「npm: try」か「npm: install-store」。
+`install-store` のあとは、ウィンドウをリロード（⌘⇧P →「Developer: Reload Window」）すると反映される。
+
+普段の VSCode に手元の VSIX や、版を指定した導入（`@1.2.3` など）は使わない。その版に固定され、ストアからの自動更新が止まる。ストア版を上書きしても直らないので、`npm run install-store` で入れ直す。
 
 ## 公開（Marketplace）
 

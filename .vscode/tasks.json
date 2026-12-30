@@ -10,10 +10,22 @@
     },
     {
       "type": "npm",
-      "script": "install-local",
+      "script": "try",
       "problemMatcher": "$tsc",
-      "label": "npm: install-local",
-      "detail": "ビルド → VSIX 生成 → この VSCode にインストール",
+      "label": "npm: try",
+      "detail": "開発中の版を、普段と別の VSCode で開く",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      }
+    },
+    {
+      "type": "npm",
+      "script": "install-store",
+      "problemMatcher": [],
+      "label": "npm: install-store",
+      "detail": "この VSCode にストア版を入れ直す（自動更新が続く）",
       "presentation": {
         "reveal": "always",
         "panel": "dedicated",
